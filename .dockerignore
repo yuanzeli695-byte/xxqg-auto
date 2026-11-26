@@ -1,0 +1,8 @@
+data/
+shots/
+MaaXuexi/
+templates/
+__pycache__/
+*.log
+*.db
+*.lock

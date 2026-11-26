@@ -1,0 +1,31 @@
+# 密钥与设备凭据：绝不能公开
+android/
+migrate/
+.env
+*.tar.gz
+*.pem
+*.key
+
+# 运行数据与截图（含手机 IP、账号页面）
+data/
+shots/
+run.log
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地备份
+*.bak-*
+config.py
+
+# 仅本地迁移说明
+MIGRATE.md

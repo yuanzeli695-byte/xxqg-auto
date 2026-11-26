@@ -1,0 +1,45 @@
+# Windows 11 / macOS 用的 compose 文件（Docker Desktop）
+#
+# 和 Linux 版的区别：
+#   1. 不能用 network_mode: host —— Docker Desktop 的 host 网络是 WSL2 虚拟机，
+#      拿不到宿主所在网段，容器会连不上手机。改成 bridge + 端口映射。
+#   2. server 必须绑 0.0.0.0，否则映射出去的 8080 连不上（XXQG_BIND）。
+#   3. adb 密钥用项目内的 ./android 目录，Windows 上 ${HOME} 不解析。
+#   4. 不挂 MaaXuexi：那是 Linux 二进制，Windows 上跑不了，而且现在也不依赖它。
+#
+# 用法：docker compose -f docker-compose.windows.yml up -d --build
+
+services:
+  xxqg:
+    build: .
+    container_name: xxqg
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      XXQG_HOUR: "0"
+      XXQG_MINUTE: "10"
+      XXQG_BIND: "0.0.0.0"
+      # 设备走宿主机的 adb server，而不是容器自己的：
+      #   1. USB 直连的设备只有宿主机的 adb 看得到，容器里看不到 USB 总线
+      #   2. 无线调试端口每次重开都会漂移、配对也会失效，三天里断了三次
+      # 宿主机需要先跑过一次 adb（server 会常驻 5037）；拔线后无线仍可用，
+      # 因为 adb connect 也是发给同一个 server。
+      ADB_SERVER_SOCKET: "tcp:host.docker.internal:5037"
+    volumes:
+      - ./data:/app/data
+      - ./shots:/shots
+      - ./templates:/app/templates
+      # adb 密钥放在项目内的 android/ 目录，容器和宿主共用同一把密钥，
+      # 手机那边就不用反复确认「允许 USB 调试」了
+      - ./android:/root/.android
+      # 源码直接挂进去：改一行就要 docker cp 一次太容易漏，而且容器一重建
+      # 所有改动就回到镜像里的旧版本
+      - ./config.py:/app/config.py
+      - ./device.py:/app/device.py
+      - ./vision.py:/app/vision.py
+      - ./score.py:/app/score.py
+      - ./runner.py:/app/runner.py
+      - ./server.py:/app/server.py
+      - ./tasks:/app/tasks

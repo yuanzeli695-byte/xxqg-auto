@@ -1,0 +1,214 @@
+"""视觉层：多模态模型调用 + 本地模板匹配。"""
+import base64
+import json
+import socket
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.signal import fftconvolve
+
+import config
+
+# 容器内偶尔会解析到 IPv6 地址而 IPv6 路径不稳定，统一优先 IPv4
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+    try:
+        infos = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+        if infos:
+            return infos
+    except Exception:
+        pass
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _ipv4_first
+
+API_KEY = config.API_KEY
+MODEL_FAST = config.MODEL_FAST
+MODEL_SMART = config.MODEL_SMART
+URL = config.URL
+TEMPLATE_DIR = config.MAA_DIR / "resource" / "image"
+LOCAL_TEMPLATE_DIR = Path(__file__).parent / "templates"
+
+
+def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str:
+    """调用多模态模型，失败时按 config.MODEL_CHAIN 逐个降级。
+
+    每次尝试换一个模型而不是原样重试：模型服务端超时（今天遇到过 VL-8B 持续超时）
+    时，重试同一个模型没有意义。
+    image 可以是单个路径，也可以是一组同题截图（题目原貌 + 滚动后的选项 +
+    「查看提示」弹窗），模型会把它们当作同一道题一起看。
+    """
+    images = list(image) if isinstance(image, (list, tuple)) else [image]
+    jpg = config.SHOT_DIR / "send.jpg"
+    parts = []
+    for path in images:
+        Image.open(path).convert("RGB").save(jpg, quality=75)
+        b64 = base64.b64encode(jpg.read_bytes()).decode()
+        parts.append({"type": "image_url",
+                      "image_url": {"url": "data:image/jpeg;base64," + b64}})
+    body = json.dumps({
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": prompt}]},
+            {"role": "user", "content": parts},
+        ],
+        "max_tokens": 300,
+    }).encode()
+
+    chain = ([model] if model else []) + [m for m in config.MODEL_CHAIN if m != model]
+    tried, last_error = [], "未知"
+    for candidate in chain[:max(1, tries)]:
+        tried.append(candidate.split("/")[-1])
+        payload = json.loads(body)
+        payload["model"] = candidate
+        req = urllib.request.Request(
+            URL, json.dumps(payload).encode(),
+            {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
+        )
+        for attempt in range(2):           # 网络抖动重试一次
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.load(resp)
+                content = (data["choices"][0]["message"]["content"] or "").strip()
+                if content:
+                    return content
+                last_error = "空响应"
+                break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "ignore")[:160]
+                last_error = f"HTTP {exc.code} {detail}"
+                if exc.code in (401, 402, 403):
+                    break                  # 凭证/余额问题，换模型也没用
+                break
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt == 0:
+                    time.sleep(1.5)
+
+    if not quiet:
+        print(f"    [模型失败] {last_error}（试过 {', '.join(tried)}）")
+    return ""
+
+
+def ncc(screen, template):
+    """归一化互相关，与 MaaFramework 同一套算法。"""
+    I = np.asarray(Image.open(screen).convert("L"), dtype=np.float64)
+    T = np.asarray(Image.open(template).convert("L"), dtype=np.float64)
+    th, tw = T.shape
+    n = th * tw
+    ones = np.ones((th, tw))
+    sI = fftconvolve(I, ones, "valid")
+    sII = fftconvolve(I * I, ones, "valid")
+    cross = fftconvolve(I, T[::-1, ::-1], "valid")
+    den = np.sqrt(np.maximum(sII - sI * sI / n, 1e-6) * (T.var() * n))
+    r = (cross - sI * T.sum() / n) / np.maximum(den, 1e-6)
+    idx = np.unravel_index(np.argmax(r), r.shape)
+    return float(r[idx]), (int(idx[1]), int(idx[0]))
+
+
+_MISSING_WARNED = set()
+
+
+def find(screen, name, threshold=0.85):
+    """整屏找模板，返回 (是否命中, (x, y))。本地模板优先。"""
+    for base in (LOCAL_TEMPLATE_DIR, TEMPLATE_DIR):
+        tpl = base / name
+        if tpl.exists():
+            score, loc = ncc(screen, tpl)
+            return score >= threshold, loc
+    # 模板缺失时以前静默返回未命中，调用方会白扫满 8 屏才放弃（实测浪费 2.5 分钟）
+    if name not in _MISSING_WARNED:
+        _MISSING_WARNED.add(name)
+        print(f"    [缺模板] {name} 在两个模板目录里都不存在")
+    return False, (0, 0)
+
+
+def find_band(screen, name, y0, y1, threshold=0.85):
+    """在 [y0, y1] 这条横向区域内找模板，坐标换算回整屏。
+
+    积分页里「去看看」按钮出现在每个板块，整屏匹配只会返回第一个；
+    限定在标题下方的区域里找，才能拿到对应板块的那个。
+    """
+    im = Image.open(screen)
+    top, bottom = max(0, int(y0)), min(im.height, int(y1))
+    if bottom <= top:
+        return False, (0, 0)
+    band = config.SHOT_DIR / "band.png"
+    im.crop((0, top, im.width, bottom)).save(band)
+    hit, (x, y) = find(band, name, threshold)
+    return hit, (x, top + y)
+
+
+def find_tiles(screen, min_votes=25):
+    """点选填空题：跨行投票找白色词块，返回 (x 中心列表, y)。
+
+    只统计宽度 55-135px 的白色区段，且需在 25 行以上重复出现，
+    文字碎片无法满足这个条件。
+    """
+    im = np.asarray(Image.open(screen).convert("RGB")).astype(int)
+    H, W, _ = im.shape
+    votes = {}
+    for y in range(500, min(1000, H)):
+        row = im[y]
+        white = (row[:, 0] >= 252) & (row[:, 1] >= 252) & (row[:, 2] >= 252)
+        start = None
+        for x in range(40, min(620, W)):
+            if white[x] and start is None:
+                start = x
+            elif not white[x] and start is not None:
+                if 55 <= x - start <= 135:
+                    key = round((start + x - 1) / 2 / 8) * 8
+                    votes.setdefault(key, set()).add(y)
+                start = None
+    strong = sorted((c, ys) for c, ys in votes.items() if len(ys) >= min_votes)
+    centers = [c for c, _ in strong]
+    y_tile = int(np.median(sorted(strong[0][1]))) if strong else None
+    return centers, y_tile
+
+
+def find_options(screen, x=360, y0=380, y1=1150):
+    """挑战答题/四人赛的选项按钮：没有 A/B 字母，只有白色圆角按钮。
+
+    做法：在屏幕中轴线上找浅灰边框（约 rgb(239,239,244)），相邻两条配成按钮。
+    题目文字也会产生零星灰点，所以最后用「按钮中心间距约 109px」的节奏
+    筛出最长的一条链，误检点因为不在节奏上会被丢弃。
+    """
+    im = np.asarray(Image.open(screen).convert("RGB")).astype(int)
+    h = im.shape[0]
+    col = im[:, int(x)]
+
+    borders = []
+    for y in range(max(0, y0), min(h, y1)):
+        r, g, b = col[y]
+        if 200 <= r < 250 and abs(r - g) < 8 and abs(int(g) - int(b)) < 12:
+            borders.append(y)
+
+    cand = []
+    for i in range(len(borders) - 1):
+        gap = borders[i + 1] - borders[i]
+        if 82 <= gap <= 92:
+            cand.append((borders[i] + borders[i + 1]) // 2)
+
+    # 去重：同一按钮可能配出多个中心
+    uniq = []
+    for c in sorted(cand):
+        if uniq and c - uniq[-1] < 60:
+            continue
+        uniq.append(c)
+
+    # 按 109px 节奏找最长链
+    best, cur = [], []
+    for c in uniq:
+        if cur and 100 <= c - cur[-1] <= 120:
+            cur.append(c)
+        else:
+            cur = [c]
+        if len(cur) > len(best):
+            best = list(cur)
+    return best

@@ -1,0 +1,144 @@
+"""得分层：进入积分中心，读总分和各项进度。
+
+两个优化：
+- ensure_center 先看当前是否已在积分页（匹配「积分规则」模板），避免每次重启应用
+- read/read_items 带缓存，同一轮里不重复调模型
+"""
+import json
+import re
+import time
+
+import config
+import device
+import vision
+
+PROMPT = (
+    "这是学习强国的积分页面截图。请只输出两个数字，用英文逗号分隔，格式为 total,today：\n"
+    "total = 「成长总积分」下方的大号数字\n"
+    "today = 「今日已累积」后面的数字（如果没有出现就写 -1）\n"
+    "不要输出任何其他文字。"
+)
+
+ITEMS_PROMPT = (
+    "这是学习强国积分规则页面。请输出一个 JSON 对象，键是项目名，"
+    "值是该项**当前已得分数**（页面上「x分/y分」里斜杠前面的数字）。\n"
+    "可能出现的项目名：登录、我要选读文章、我要视听学习、每日答题、趣味答题、订阅、发表观点、本地频道、强国运动。\n"
+    "只输出 JSON，不要解释。例如：{\"每日答题\": 5, \"订阅\": 0}"
+)
+
+_cache = {"ts": 0, "data": None, "items": None, "items_ts": 0}
+CACHE_TTL = 60
+
+
+def ensure_center():
+    """确保停在积分中心，并且页面已加载完成。
+
+    只看 activity 不够：WebView 页面在 activity 起来后还要几秒渲染，
+    任务如果这时开始滑动就会滑到空页面上（实际踩过）。
+    """
+    # 答题页开了防截屏，停在那里连 probe 都截不出来；先归位再判断
+    try:
+        shot = device.shot("probe")
+    except RuntimeError:
+        device.home()
+        time.sleep(2)
+        shot = device.shot("probe")
+    hit, _ = vision.find(shot, "积分规则.png", 0.85)
+    if hit and "CommonWebViewActivity" in device.activity():
+        return
+    device.home()
+    device.tap(672, 127)          # 我的
+    time.sleep(3)
+    device.tap(157, 645)          # 学习积分
+    for _ in range(15):
+        time.sleep(1)
+        shot = device.shot("probe")
+        hit, _ = vision.find(shot, "积分规则.png", 0.85)
+        if hit:
+            return
+    time.sleep(2)
+
+
+# 兼容旧调用名
+open_center = ensure_center
+
+
+def read(force=False) -> dict:
+    """返回 {"total": int|None, "today": int|None, "raw": str}。"""
+    if not force and time.time() - _cache["ts"] < CACHE_TTL and _cache["data"]:
+        return _cache["data"]
+    try:
+        ensure_center()
+        shot = device.wait_stable("score")
+        raw = vision.ask(shot, PROMPT, model=vision.MODEL_SMART)
+        nums = re.findall(r"-?\d+", raw)
+        data = {"total": None, "today": None, "raw": raw}
+        if len(nums) >= 2:
+            data["total"] = int(nums[0])
+            data["today"] = int(nums[1])
+        _cache.update(ts=time.time(), data=data)
+        return data
+    except Exception as exc:
+        return {"total": None, "today": None, "error": str(exc)}
+
+
+def _parse_json(raw: str) -> dict:
+    text = raw.strip()
+    if "```" in text:
+        text = text.split("```")[1].replace("json", "", 1)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < 0:
+        return {}
+    try:
+        return json.loads(text[start:end + 1])
+    except Exception:
+        return {}
+
+
+def read_items(force=False) -> dict:
+    """滚动读取各项「当前/上限」，返回 {"每日答题": (5, 5), ...}。
+
+    只接受白名单里的项目名；同一项在多张截图里出现时取当前分更大的那组，
+    避免后一张图的脏数据覆盖前面的正确值。
+    """
+    if not force and time.time() - _cache["items_ts"] < CACHE_TTL and _cache["items"]:
+        return _cache["items"]
+
+    merged = {}
+    try:
+        ensure_center()
+        for i in range(3):
+            shot = device.wait_stable(f"items{i}")
+            part = _parse_json(vision.ask(shot, ITEMS_PROMPT, model=vision.MODEL_SMART))
+            for key, val in part.items():
+                name = key.replace("我要", "")
+                if name not in config.CAPS:
+                    continue
+                nums = re.findall(r"\d+", str(val))
+                if not nums:
+                    continue
+                cur = int(nums[0])
+                cap = config.CAPS[name]
+                pair = (min(cur, cap), cap)
+                if name not in merged or pair[0] > merged[name][0]:
+                    merged[name] = pair
+            device.swipe(360, 900, 360, 300, 400)
+            time.sleep(2)
+    except Exception:
+        pass
+
+    _cache.update(items=merged, items_ts=time.time())
+    return merged
+
+
+def full(items: dict, name: str) -> bool:
+    """判断某项是否已满。读不到时按未满处理（宁可多跑一次也不漏分）。"""
+    cur = items.get(name)
+    return bool(cur) and cur[0] >= cur[1]
+
+
+def delta(before: dict, after: dict, name: str) -> int:
+    """两次 items 快照之间某项涨了多少分。"""
+    a = before.get(name, (0, 0))[0]
+    b = after.get(name, (0, 0))[0]
+    return b - a

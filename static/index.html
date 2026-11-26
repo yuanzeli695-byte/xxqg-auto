@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>学习强国控制台</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#262b36; --fg:#e6e8ee;
+          --muted:#8b93a7; --ok:#3ddc84; --warn:#ffb020; --err:#ff5c5c; --accent:#e8463f; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px;
+           border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; font-weight:600; }
+  .chip { background:var(--card); border:1px solid var(--line); border-radius:999px;
+          padding:4px 12px; font-size:13px; color:var(--muted); }
+  .chip b { color:var(--fg); font-size:15px; }
+  .spacer { flex:1; }
+  button { background:var(--card); color:var(--fg); border:1px solid var(--line);
+           border-radius:8px; padding:7px 14px; cursor:pointer; font-size:13px; }
+  button:hover { border-color:#3a4152; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  main { display:grid; grid-template-columns: 1fr 360px; gap:16px; padding:16px; }
+  @media (max-width: 900px){ main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; }
+  .card h2 { font-size:13px; color:var(--muted); font-weight:500; margin:0;
+             padding:12px 16px; border-bottom:1px solid var(--line); }
+  .items { padding:8px; }
+  .item { display:flex; align-items:center; gap:12px; padding:9px 8px;
+          border-radius:8px; }
+  .item:hover { background:#1c2028; }
+  .item .name { width:86px; font-size:13px; }
+  .bar { flex:1; height:6px; background:#20242e; border-radius:3px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:linear-gradient(90deg,#e8463f,#ff8a5c); }
+  .item .num { width:64px; text-align:right; font-variant-numeric:tabular-nums;
+               color:var(--muted); font-size:12px; }
+  .item .num.full { color:var(--ok); }
+  .item button { padding:4px 10px; font-size:12px; }
+  .shot { padding:10px; }
+  .shot img { width:100%; border-radius:8px; display:block; background:#000;
+              min-height:120px; object-fit:contain; }
+  #log { margin:0 16px 16px; height:260px; overflow:auto; background:#0b0d11;
+         border:1px solid var(--line); border-radius:10px; padding:10px 12px;
+         font:12px/1.6 ui-monospace,Menlo,Consolas,monospace; color:#c7cddb;
+         white-space:pre-wrap; }
+  #log .err { color:var(--err); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .dot.on { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>学习强国控制台</h1>
+  <span class="chip"><span id="dot" class="dot"></span> <span id="phase">空闲</span></span>
+  <span class="chip">今日 <b id="today">–</b></span>
+  <span class="chip">累计 <b id="total">–</b></span>
+  <span class="chip">下次 <b id="next">--:--</b></span>
+  <span class="spacer"></span>
+  <button class="primary" id="runAll" onclick="run('all')">全部运行</button>
+  <button id="stop" onclick="stop()">停止</button>
+</header>
+
+<main>
+  <section class="card">
+    <h2>各项进度</h2>
+    <div class="items" id="items"></div>
+  </section>
+  <section class="card">
+    <h2>手机画面</h2>
+    <div class="shot"><img id="shot" alt="暂无截图"></div>
+  </section>
+</main>
+
+<pre id="log"></pre>
+
+<script>
+const ORDER = ["趣味答题","每日答题","订阅","发表观点","选读文章","视听学习","登录","本地频道","强国运动"];
+let running = false;
+
+function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e; }
+
+async function refresh(){
+  try {
+    const s = await (await fetch('/api/state')).json();
+    running = !!s.running;
+    document.getElementById('dot').className = 'dot' + (running ? ' on' : '');
+    document.getElementById('phase').textContent =
+      running ? ('运行中' + (s.task ? '：' + s.task : '')) : (s.phase === 'done' ? '已完成' : '空闲');
+    const sc = s.score || {};
+    document.getElementById('today').textContent = s.today ?? sc.today ?? '–';
+    document.getElementById('total').textContent = s.total ?? sc.total ?? '–';
+    document.getElementById('next').textContent = s.next_run || '--:--';
+    document.getElementById('runAll').disabled = running;
+    document.getElementById('stop').disabled = !running;
+    renderItems(s.items || {});
+  } catch(e){ /* 服务重启瞬间忽略 */ }
+}
+
+function renderItems(items){
+  const box = document.getElementById('items');
+  box.innerHTML = '';
+  const names = Object.keys(items).length ? ORDER.filter(n => items[n]).concat(
+      Object.keys(items).filter(n => !ORDER.includes(n))) : ORDER;
+  for (const name of names){
+    const pair = items[name];
+    const has = !!pair;
+    const [cur, cap] = pair || [0, 0];
+    const row = el('div','item');
+    row.appendChild(el('div','name',name));
+    const bar = el('div','bar'); const fill = el('i');
+    fill.style.width = (has && cap) ? Math.min(100, cur/cap*100) + '%' : '0';
+    bar.appendChild(fill); row.appendChild(bar);
+    const num = el('div','num' + (has && cap > 0 && cur >= cap ? ' full':''),
+                    has ? `${cur}/${cap}` : '–');
+    row.appendChild(num);
+    const btn = el('button', null, '运行');
+    btn.disabled = running;
+    btn.onclick = () => run(name);
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+}
+
+async function run(tasks){
+  const r = await fetch('/api/run', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({tasks})});
+  if (r.status === 409) { log('已有任务在运行'); }
+  refresh();
+}
+async function stop(){
+  await fetch('/api/stop', {method:'POST'});
+  refresh();
+}
+
+function log(line, cls){
+  const box = document.getElementById('log');
+  const div = el('div', cls, line);
+  box.appendChild(div);
+  while (box.childNodes.length > 800) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+const es = new EventSource('/api/logs');
+es.onmessage = e => {
+  try {
+    const item = JSON.parse(e.data);
+    const line = item.line || '';
+    const cls = /异常|失败|错误|error|Error|中止/.test(line) ? 'err' : '';
+    log(line, cls);
+  } catch(_) {}
+};
+es.onerror = () => { /* EventSource 自动重连 */ };
+
+setInterval(() => {
+  const img = document.getElementById('shot');
+  img.src = '/api/shot?t=' + Date.now();
+}, 3000);
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

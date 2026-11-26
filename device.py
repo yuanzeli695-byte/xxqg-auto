@@ -1,0 +1,361 @@
+"""ADB 设备层：连接、截图、点击、滑动、页面状态、预检。
+
+关键可靠性设计：
+- sh() 失败会自动清空缓存的序列号并重连，避免断线后全线崩溃
+- wait_stable 只比对屏幕中部，避免状态栏时钟/视频动画导致永不静止
+"""
+import hashlib
+import subprocess
+import time
+from pathlib import Path
+
+import config
+
+SHOT_DIR = config.SHOT_DIR
+SHOT_DIR.mkdir(exist_ok=True)
+PKG = config.PKG
+
+
+def _serial() -> str:
+    try:
+        out = subprocess.run(
+            ["adb", "devices"], capture_output=True, text=True, timeout=15,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("adb devices 超时")
+    for line in out.splitlines()[1:]:
+        if "\tdevice" in line:
+            return line.split("\t")[0].strip()
+    raise RuntimeError("没有可用的 adb 设备，请先 adb connect")
+
+
+ADDR_FILE = config.ADDR_FILE
+
+
+def remember(addr: str):
+    ADDR_FILE.write_text(addr)
+
+
+SCAN_RANGE = (30000, 50001)
+
+
+def _scan_ports(host, timeout=0.8, workers=800):
+    """扫出主机上所有开放端口。
+
+    无线调试端口每次重开都会变（实测 42153 → 41803 → 38951 → 42113），
+    mDNS 又被 AP 隔离阻断，扫端口是唯一能无人值守自愈的手段。
+    """
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(p):
+        s = socket.socket()
+        s.settimeout(timeout)
+        try:
+            return p if s.connect_ex((host, p)) == 0 else None
+        except Exception:
+            return None
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return [p for p in ex.map(probe, range(*SCAN_RANGE)) if p]
+
+
+def reconnect() -> bool:
+    """断线自愈：上次地址 → mDNS → 端口扫描。"""
+    candidates = []
+    if ADDR_FILE.exists():
+        candidates.append(ADDR_FILE.read_text().strip())
+    try:
+        mdns = subprocess.run(
+            ["adb", "mdns", "services"], capture_output=True, text=True, timeout=10,
+        ).stdout
+        for line in mdns.splitlines():
+            if "_adb-tls-connect._tcp" in line:
+                parts = line.split()
+                for i, p in enumerate(parts):
+                    if p.startswith("_adb-tls-connect._tcp") and i + 1 < len(parts):
+                        candidates.append(parts[i + 1])
+    except Exception:
+        pass
+
+    hosts = list({c.rsplit(":", 1)[0] for c in candidates if ":" in c})
+    for host in hosts:
+        for p in _scan_ports(host):
+            addr = f"{host}:{p}"
+            if addr not in candidates:
+                candidates.append(addr)
+
+    for addr in candidates:
+        try:
+            subprocess.run(["adb", "connect", addr], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            # 命令超时不代表没连上，adbd 的应答可能只是慢；下面照样验证一次
+            pass
+        time.sleep(1.2)
+        try:
+            _serial()
+            remember(addr)
+            return True
+        except RuntimeError:
+            continue
+    return False
+
+
+SERIAL = None
+
+
+def reset():
+    global SERIAL
+    SERIAL = None
+
+
+def serial() -> str:
+    global SERIAL
+    if SERIAL is None:
+        try:
+            SERIAL = _serial()
+        except RuntimeError:
+            if not reconnect():
+                raise
+            SERIAL = _serial()
+    return SERIAL
+
+
+def sh(*args, timeout=30, retry=2) -> bytes:
+    """执行 adb 命令。失败时清空序列号缓存、重连、再试。
+
+    无线 adb 在信号差的时候单条命令能卡满超时，只给一次重连机会
+    不够用（实测 swipe/wm size 会连续超时），这里留两次。
+    """
+    try:
+        result = subprocess.run(
+            ["adb", "-s", serial(), *map(str, args)],
+            capture_output=True, timeout=timeout,
+        )
+        if result.returncode != 0 and not result.stdout:
+            raise RuntimeError(result.stderr.decode("utf-8", "ignore").strip()[:120])
+        return result.stdout
+    except (subprocess.TimeoutExpired, RuntimeError):
+        if retry <= 0:
+            raise
+        reset()
+        if not reconnect():
+            raise
+        time.sleep(1)
+        return sh(*args, timeout=timeout, retry=retry - 1)
+
+
+def shot(name="shot") -> Path:
+    """截图。Doze 边缘或网络抖动时 screencap 会传回半张 PNG，
+    直接交给 PIL 会抛 image file is truncated，这里校验后重试。"""
+    from PIL import Image
+
+    path = SHOT_DIR / f"{name}.png"
+    last = None
+    for _ in range(3):
+        path.write_bytes(sh("exec-out", "screencap", "-p"))
+        try:
+            with Image.open(path) as im:
+                im.verify()
+            return path
+        except Exception as exc:
+            last = exc
+            time.sleep(0.8)
+    raise RuntimeError(f"截图失败：{last}")
+
+
+def tap(x, y):
+    sh("shell", "input", "tap", int(x), int(y))
+
+
+def swipe(x1, y1, x2, y2, ms=400):
+    sh("shell", "input", "swipe", int(x1), int(y1), int(x2), int(y2), int(ms))
+
+
+def key(code):
+    sh("shell", "input", "keyevent", code)
+
+
+def activity() -> str:
+    out = sh("shell", "dumpsys", "window").decode("utf-8", "ignore")
+    for line in out.splitlines():
+        if "mCurrentFocus" in line:
+            return line.strip()
+    return ""
+
+
+def _region_hash(png: Path) -> str:
+    """只取屏幕中部做指纹：状态栏时钟和视频画面不会造成干扰。"""
+    from PIL import Image
+    im = Image.open(png).convert("L").crop((80, 200, 640, 1100)).resize((140, 225))
+    return hashlib.md5(im.tobytes()).hexdigest()
+
+
+def wait_stable(name="stable", max_wait=12, interval=1.0) -> Path:
+    """连续两帧中部区域一致才返回。
+
+    必须走 shot()，不能自己调 screencap——防截屏页面会返回 0 字节，
+    直接交给 _region_hash 就是 UnidentifiedImageError。
+    """
+    prev = None
+    path = SHOT_DIR / f"{name}.png"
+    for _ in range(max_wait):
+        path = shot(name)
+        digest = _region_hash(path)
+        if digest == prev:
+            return path
+        prev = digest
+        time.sleep(interval)
+    return path
+
+
+def screen_on() -> bool:
+    # 只认 mWakefulness：AOD 息屏显示下「Display Power: state=ON」也是真的，
+    # 按那个判断会误以为已经醒了，后面 home() 就拉不起应用
+    out = sh("shell", "dumpsys", "power").decode("utf-8", "ignore")
+    return "mWakefulness=Awake" in out
+
+
+def wake():
+    """从息屏 / Doze 里唤醒。
+
+    Doze 状态下第一次 keyevent 往往只是点亮 AOD，要连发几次才算真醒。
+    """
+    for _ in range(4):
+        if screen_on():
+            break
+        sh("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        time.sleep(1.2)
+    try:
+        sh("shell", "wm", "dismiss-keyguard")
+    except Exception:
+        pass
+    time.sleep(0.5)
+
+
+def home():
+    """最强力归位：杀进程重开，回到首页。
+
+    应用有页面恢复机制，force-stop 后可能落回上次的 WebView 页面，
+    所以再用返回键退几层兜底。
+    """
+    for _ in range(2):
+        wake()          # Doze 里 monkey 拉不起应用，每次重试前先醒一次
+        sh("shell", "am", "force-stop", PKG)
+        time.sleep(1.5)
+        sh("shell", "monkey", "-p", PKG, "1", timeout=20)
+        for _ in range(10):
+            if "HomeActivity" in activity():
+                return
+            time.sleep(1)
+        for _ in range(6):
+            key(4)                       # 返回，退出恢复出来的页面栈
+            time.sleep(0.8)
+            if "HomeActivity" in activity():
+                return
+    raise RuntimeError("无法回到学习强国首页")
+
+
+def launch() -> bool:
+    """把应用拉到前台，不杀进程。MaaXuexi 开始任务前需要应用在前台。"""
+    sh("shell", "monkey", "-p", PKG, "1", timeout=20)
+    for _ in range(10):
+        if "HomeActivity" in activity():
+            return True
+        time.sleep(1)
+    return False
+
+
+def text(content: str, switch_ime: bool = True):
+    """通过 ADBKeyboard 广播中文文本。先确认输入法确实可用，避免静默失败。
+
+    switch_ime=False 用于「刚切过输入法」的场景：切换 IME 会让输入框失焦，
+    广播发出去没人接收，必须让调用方自己重新点一次输入框再发。
+    """
+    if switch_ime:
+        set_ime("adb")
+    ime_list = sh("shell", "ime", "list", "-s").decode("utf-8", "ignore")
+    if config.IME_ADB not in ime_list:
+        raise RuntimeError("ADBKeyboard 未启用，无法输入中文")
+    sh("shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", content)
+
+
+def set_ime(which: str = "adb"):
+    sh("shell", "ime", "set", config.IME_ADB if which == "adb" else config.IME_BAIDU)
+
+
+def preflight(verbose=True) -> bool:
+    """每次运行前必须通过的检查。任何一项失败都会让后续识别失效。"""
+    ok_all = True
+
+    def report(name, ok, detail=""):
+        nonlocal ok_all
+        ok_all = ok_all and ok
+        if verbose:
+            print(f"  {'OK ' if ok else 'FAIL'} {name} {detail}")
+
+    # 设备没连上时 wake() 会直接抛 RuntimeError，不兜住的话整个 runner 崩掉，
+    # 外面那三次重试一次都轮不到
+    try:
+        wake()
+    except Exception as exc:
+        report("唤醒", False, str(exc)[:80])
+        return False
+
+    try:
+        home()
+        report("首页", True)
+    except Exception as exc:
+        report("首页", False, str(exc))
+        return False
+
+    size = sh("shell", "wm", "size").decode().strip()
+    if "Override size: 720x1280" not in size:
+        sh("shell", "wm", "size", "720x1280")
+        sh("shell", "wm", "density", "240")
+        time.sleep(2)
+        report("分辨率", True, "已重设为 720x1280")
+    else:
+        report("分辨率", True, "720x1280")
+
+    night = sh("shell", "cmd", "uimode", "night").decode().strip()
+    if "no" not in night:
+        sh("shell", "cmd", "uimode", "night", "no")
+        time.sleep(2)
+        report("浅色模式", True, "已切换")
+    else:
+        report("浅色模式", True)
+
+    sh("shell", "settings", "put", "system", "screen_off_timeout", "3600000")
+    report("屏幕超时", True, "1 小时")
+
+    return ok_all
+
+
+def ensure_resolution() -> bool:
+    """确保 720x1280/240dpi 覆盖生效。
+
+    手机重启会清掉 wm size 覆盖，之后所有按 720×1280 写死的坐标全部错位
+    （实际导致过：打开合集页而非文章页、评论静默失败）。
+    """
+    size = sh("shell", "wm", "size").decode("utf-8", "ignore")
+    if "Override size: 720x1280" in size:
+        return False
+    sh("shell", "wm", "size", "720x1280")
+    sh("shell", "wm", "density", "240")
+    time.sleep(2)
+    return True
+
+
+def battery_level():
+    """解析失败返回 None（未知），不要当成低电量。"""
+    try:
+        out = sh("shell", "dumpsys", "battery").decode("utf-8", "ignore")
+        for line in out.splitlines():
+            if "level:" in line:
+                return int(line.split(":")[1].strip())
+    except Exception:
+        pass
+    return None
