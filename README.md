@@ -36,7 +36,7 @@
 |---|---|
 | 手机系统 | Android 7.0 及以上，需开启「开发者选项 → USB 调试 / 无线调试」 |
 | 分辨率 | 程序会把屏幕覆盖为 **720×1280**（`wm size`），模板坐标与点击位置都基于这个尺寸 |
-| 实测机型 | HONOR 70（Android 12），720×1280 覆盖下稳定运行 |
+| 实测机型 | HONOR 70（FNE-AN00，Android 14 / SDK 34），720×1280 覆盖下稳定运行 |
 | 其他机型 | 理论上任何允许 `wm size` 覆盖的 Android 设备都能用；个别系统限制覆盖或强制刷新率/挖孔布局不同，可能需要重截 `templates/` 里的模板 |
 | 输入法 | 需安装 [ADBKeyboard](https://github.com/senzhk/ADBKeyBoard)，用于「发表观点」输入中文 |
 | 宿主机 | Windows / macOS（Docker Desktop）、Linux 均可 |
