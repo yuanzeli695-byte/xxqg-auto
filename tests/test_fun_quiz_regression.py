@@ -156,7 +156,7 @@ class PlayTest(unittest.TestCase):
             self._find_result_on(self.S1, self.S2),
             [self.S1, self.S2], options_fn=lambda self_, shot: [],
         )
-        got = fq.FunQuiz()._play()
+        got = fq.FunQuiz()._play("四人赛")
         self.assertEqual(got, 0)
         self.assertEqual(tap.call_args_list, [mock.call(360, 946)])
         ask.assert_not_called()
@@ -171,7 +171,7 @@ class PlayTest(unittest.TestCase):
             fake_find, [self.S1, self.S2, self.S3],
             options_fn=lambda self_, shot: [],
         )
-        got = fq.FunQuiz()._play()
+        got = fq.FunQuiz()._play("四人赛")
         self.assertEqual(got, 0)
         self.assertEqual(tap.call_args_list,
                          [mock.call(507, 915), mock.call(360, 946)])
@@ -192,7 +192,7 @@ class PlayTest(unittest.TestCase):
             options_fn=None,  # 走真实 _options：帧1 识别到 A、B
             ask=["1"],
         )
-        got = fq.FunQuiz()._play()
+        got = fq.FunQuiz()._play("四人赛")
         self.assertEqual(got, 1)
         self.assertEqual(tap.call_args_list, [mock.call(360, 118)])
 
@@ -207,7 +207,7 @@ class PlayTest(unittest.TestCase):
             options_fn=lambda self_, shot: [(0, 118), (2, 318)],
             ask=["2", "3"],
         )
-        got = fq.FunQuiz()._play()
+        got = fq.FunQuiz()._play("四人赛")
         self.assertEqual(got, 1)
         # 只点过一次 (360,318)（C），从未把 C 当第 2 个点 (360,118)
         self.assertEqual(tap.call_args_list, [mock.call(360, 318)])

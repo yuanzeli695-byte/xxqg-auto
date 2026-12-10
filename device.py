@@ -16,16 +16,24 @@ SHOT_DIR.mkdir(exist_ok=True)
 PKG = config.PKG
 
 
-def _serial() -> str:
+def _serials() -> list[str]:
     try:
         out = subprocess.run(
             ["adb", "devices"], capture_output=True, text=True, timeout=15,
         ).stdout
     except subprocess.TimeoutExpired:
         raise RuntimeError("adb devices 超时")
-    for line in out.splitlines()[1:]:
-        if "\tdevice" in line:
-            return line.split("\t")[0].strip()
+    return [
+        line.split("\t")[0].strip()
+        for line in out.splitlines()[1:]
+        if "\tdevice" in line
+    ]
+
+
+def _serial() -> str:
+    found = _serials()
+    if found:
+        return found[0]
     raise RuntimeError("没有可用的 adb 设备，请先 adb connect")
 
 
@@ -37,6 +45,13 @@ def remember(addr: str):
 
 
 SCAN_RANGE = (30000, 50001)
+# 接上端口后对端多久内不出声就不再把它当 adbd 候选
+PROBE_TIMEOUT = 1.0
+MAX_SCAN_PER_HOST = 12
+# 开放端口多到这个程度的主机是端口全收的防火墙，不是手机，扫出来的结果没有意义
+MAX_OPEN_PORTS = 200
+# 一轮 reconnect 的总耗时上限，超了就交给预检的下一次重试
+RECONNECT_BUDGET = 90
 
 
 def _scan_ports(host, timeout=0.8, workers=800):
@@ -62,32 +77,55 @@ def _scan_ports(host, timeout=0.8, workers=800):
         return [p for p in ex.map(probe, range(*SCAN_RANGE)) if p]
 
 
-def reconnect() -> bool:
-    """断线自愈：上次地址 → mDNS → 端口扫描。"""
-    candidates = []
-    if ADDR_FILE.exists():
-        candidates.append(ADDR_FILE.read_text().strip())
+def _adb_like(host, ports, workers=64):
+    """只留下连上之后马上断开或应答的端口。
+
+    有的主机被防火墙整段 accept 下来却永不应答（实测 30253-30400 全开），
+    adb connect 每个都要干等 10 秒，一轮预检能拖到 20 分钟。真 adbd 收到
+    不合规的握手会立刻断开，所以用这个特征并行筛一遍，代价是无响应端口的
+    超时时间，而不是每个 10 秒。
+    """
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ok(p):
+        s = socket.socket()
+        s.settimeout(PROBE_TIMEOUT)
+        try:
+            s.connect((host, p))
+            s.recv(1)
+            return p
+        except OSError:
+            return None
+        finally:
+            s.close()
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return [p for p in ex.map(ok, ports) if p]
+
+
+def _mdns_candidates() -> list:
     try:
         mdns = subprocess.run(
             ["adb", "mdns", "services"], capture_output=True, text=True, timeout=10,
         ).stdout
-        for line in mdns.splitlines():
-            if "_adb-tls-connect._tcp" in line:
-                parts = line.split()
-                for i, p in enumerate(parts):
-                    if p.startswith("_adb-tls-connect._tcp") and i + 1 < len(parts):
-                        candidates.append(parts[i + 1])
     except Exception:
-        pass
+        return []
+    found = []
+    for line in mdns.splitlines():
+        if "_adb-tls-connect._tcp" not in line:
+            continue
+        parts = line.split()
+        for i, p in enumerate(parts):
+            if p.startswith("_adb-tls-connect._tcp") and i + 1 < len(parts):
+                found.append(parts[i + 1])
+    return found
 
-    hosts = list({c.rsplit(":", 1)[0] for c in candidates if ":" in c})
-    for host in hosts:
-        for p in _scan_ports(host):
-            addr = f"{host}:{p}"
-            if addr not in candidates:
-                candidates.append(addr)
 
-    for addr in candidates:
+def _try_connect(addrs, deadline) -> bool:
+    for addr in addrs:
+        if time.monotonic() > deadline:
+            return False
         try:
             subprocess.run(["adb", "connect", addr], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired:
@@ -95,12 +133,48 @@ def reconnect() -> bool:
             pass
         time.sleep(1.2)
         try:
-            _serial()
-            remember(addr)
-            return True
+            online = _serials()
         except RuntimeError:
             continue
+        if not online:
+            continue
+        # 记真正在线的那个地址，而不是刚试过的候选：候选项里混着别的机器/失效端口，
+        # 写进去下次启动就会拿着错地址去连
+        net = [s for s in online if ":" in s]
+        if addr in net:
+            remember(addr)
+        elif net:
+            remember(net[0])
+        return True
     return False
+
+
+def reconnect() -> bool:
+    """断线自愈：上次地址 → mDNS → 端口扫描。
+
+    先试已知地址，连上了就不扫端口——扫一台主机的 2 万个端口要 20 秒左右，
+    每次预检都白付这个代价。
+    """
+    deadline = time.monotonic() + RECONNECT_BUDGET
+    known = []
+    if ADDR_FILE.exists():
+        known.append(ADDR_FILE.read_text().strip())
+    known.extend(_mdns_candidates())
+    known = [a for i, a in enumerate(known) if a and a not in known[:i]]
+
+    if _try_connect(known, deadline):
+        return True
+
+    scanned = []
+    for host in {a.rsplit(":", 1)[0] for a in known if ":" in a}:
+        ports = _scan_ports(host)
+        if len(ports) > MAX_OPEN_PORTS:
+            continue
+        for p in _adb_like(host, ports)[:MAX_SCAN_PER_HOST]:
+            addr = f"{host}:{p}"
+            if addr not in known:
+                scanned.append(addr)
+    return _try_connect(scanned, deadline)
 
 
 SERIAL = None
