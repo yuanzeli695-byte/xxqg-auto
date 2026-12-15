@@ -18,16 +18,19 @@ PKG = config.PKG
 
 def _serials() -> list[str]:
     try:
-        out = subprocess.run(
+        result = subprocess.run(
             ["adb", "devices"], capture_output=True, text=True, timeout=15,
-        ).stdout
+        )
+        if result.returncode:
+            raise RuntimeError("无法访问 ADB 服务，请检查宿主机连接")
+        out = result.stdout
     except subprocess.TimeoutExpired:
         raise RuntimeError("adb devices 超时")
-    return [
-        line.split("\t")[0].strip()
-        for line in out.splitlines()[1:]
-        if "\tdevice" in line
-    ]
+    rows = [line.split() for line in out.splitlines()[1:] if "\t" in line]
+    online = [row[0] for row in rows if len(row) > 1 and row[1] == "device"]
+    if not online and any("unauthorized" in row for row in rows):
+        raise RuntimeError("手机尚未授权，请解锁并确认 USB 调试授权")
+    return online
 
 
 def _serial() -> str:
@@ -199,12 +202,12 @@ ACTIVE = False
 def serial() -> str:
     global SERIAL
     if SERIAL is None:
-        SERIAL = _serial()
+        candidate = _serial()
         if ACTIVE:
             import portable
-            if portable.identity(SERIAL) != (config.DATA_DIR / "device.id").read_text():
-                SERIAL = None
+            if portable.identity(candidate) != (config.DATA_DIR / "device.id").read_text():
                 raise RuntimeError("设备身份变化，停止操作")
+        SERIAL = candidate
     return SERIAL
 
 
@@ -215,7 +218,7 @@ def sh(*args, timeout=30, retry=2) -> bytes:
     不够用（实测 swipe/wm size 会连续超时），这里留两次。
     """
     try:
-        if ACTIVE and args[0] == "shell" and args[1] in ("input", "am", "monkey", "wm", "uiautomator"):
+        if ACTIVE and (args[0] == "exec-out" or args[1] in ("input", "am", "monkey", "wm", "uiautomator")):
             import portable
             if portable.identity(serial()) != (config.DATA_DIR / "device.id").read_text():
                 raise RuntimeError("设备已变更")

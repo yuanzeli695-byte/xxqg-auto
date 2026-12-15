@@ -114,8 +114,8 @@ class RunReq(BaseModel):
 
 
 def _reader(child):
-    pipe = child.stdout
     """后台线程：把 runner 的 JSON 行转成日志缓冲和任务状态。"""
+    pipe = child.stdout
     global proc
     for raw in iter(pipe.readline, b""):
         line = raw.decode("utf-8", "ignore").rstrip()
@@ -174,6 +174,8 @@ def launch(tasks, force=False) -> dict:
     with proc_lock:
         if proc and proc.poll() is None:
             raise HTTPException(status_code=409, detail="已有任务在运行")
+        if (config.DATA_DIR / "restore.json").exists():
+            raise HTTPException(409, "上次设置未恢复，请先连接原手机并恢复设置")
         cmd = [sys.executable, str(ROOT / "runner.py"), "--json",
                "--tasks", tasks if isinstance(tasks, str) else ",".join(tasks)]
         if force:
@@ -196,12 +198,14 @@ def api_stop():
     with proc_lock:
         if not proc or proc.poll() is not None:
             return {"ok": False, "msg": "没有正在运行的任务"}
-        proc.terminate()
-        try:
-            proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()          # 任务卡在子进程里时 terminate 无效，兜底强杀
-            push("执行器未响应，已强制结束")
+        child = proc
+        child.terminate()
+    # 释放进程锁，让状态查询和日志在恢复设置期间仍能响应。
+    try:
+        child.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        push("执行器未响应，已强制结束，请确认是否需要恢复设置")
     push("已发送停止信号")
     return {"ok": True}
 
@@ -217,6 +221,7 @@ def api_state():
     if last_score["total"] is None and isinstance(st.get("total"), int):
         last_score["total"] = st["total"]
     st["running"] = running
+    st["pending_restore"] = (config.DATA_DIR / "restore.json").exists() and not running
     st["tasks"] = task_state
     st["items"] = last_items
     st["score"] = last_score
@@ -319,8 +324,8 @@ def scheduler():
                 try:
                     launch("all")
                     push(f"[定时] {today} {now.hour:02d} 点档自动任务已启动")
-                except HTTPException:
-                    push("[定时] 跳过：已有任务在运行")
+                except HTTPException as exc:
+                    push(f"[定时] 跳过：{exc.detail}")
             else:
                 _mark_slot(slot)
                 push("[定时] 今日已有得分，跳过补跑档")

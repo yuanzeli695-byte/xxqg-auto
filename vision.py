@@ -96,23 +96,51 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
     return ""
 
 
+def _integral(values):
+    table = np.zeros((values.shape[0] + 1, values.shape[1] + 1), dtype=np.float64)
+    np.cumsum(values, axis=1, out=table[1:, 1:])
+    np.cumsum(table, axis=0, out=table)
+    return table
+
+
+def _windows(table, h, w):
+    return (table[h:, w:] - table[:-h, w:]
+            - table[h:, :-w] + table[:-h, :-w])
+
+
+class _Frame:
+    """同一次多尺度匹配只解码一次截图，不跨页面缓存。"""
+
+    def __init__(self, screen):
+        with Image.open(screen) as image:
+            self.pixels = np.asarray(image.convert("L"), dtype=np.float64)
+        self.sums = _integral(self.pixels)
+        self.squares = _integral(self.pixels * self.pixels)
+
+    def match(self, source):
+        template = np.asarray(source.convert("L"), dtype=np.float64)
+        h, w = template.shape
+        if h > self.pixels.shape[0] or w > self.pixels.shape[1]:
+            return -1.0, (0, 0)
+        centered = template - template.mean()
+        energy = np.sum(centered * centered)
+        if energy == 0:
+            return -1.0, (0, 0)
+        total = _windows(self.sums, h, w)
+        variance = _windows(self.squares, h, w) - total * total / template.size
+        corr = fftconvolve(self.pixels, centered[::-1, ::-1], "valid")
+        corr /= np.sqrt(np.maximum(variance, 1e-6) * energy)
+        corr[variance <= 0] = 0
+        row, col = np.unravel_index(np.argmax(corr), corr.shape)
+        return float(corr[row, col]), (int(col), int(row))
+
+
 def ncc(screen, template):
-    """归一化互相关，与 MaaFramework 同一套算法。"""
-    I = np.asarray(Image.open(screen).convert("L"), dtype=np.float64)
-    source = template if isinstance(template, Image.Image) else Image.open(template)
-    T = np.asarray(source.convert("L"), dtype=np.float64)
-    if any(a < b for a, b in zip(I.shape, T.shape)):
-        return -1.0, (0, 0)
-    th, tw = T.shape
-    n = th * tw
-    ones = np.ones((th, tw))
-    sI = fftconvolve(I, ones, "valid")
-    sII = fftconvolve(I * I, ones, "valid")
-    cross = fftconvolve(I, T[::-1, ::-1], "valid")
-    den = np.sqrt(np.maximum(sII - sI * sI / n, 1e-6) * (T.var() * n))
-    r = (cross - sI * T.sum() / n) / np.maximum(den, 1e-6)
-    idx = np.unravel_index(np.argmax(r), r.shape)
-    return float(r[idx]), (int(idx[1]), int(idx[0]))
+    frame = _Frame(screen)
+    if isinstance(template, Image.Image):
+        return frame.match(template)
+    with Image.open(template) as image:
+        return frame.match(image)
 
 
 _MISSING_WARNED = set()
@@ -123,7 +151,9 @@ def find(screen, name, threshold=0.85):
     for base in (LOCAL_TEMPLATE_DIR, TEMPLATE_DIR):
         tpl = base / name
         if tpl.exists():
-            score, loc = ncc(screen, tpl)
+            frame = _Frame(screen)
+            with Image.open(tpl) as image:
+                score, loc = frame.match(image)
             if score >= 0.995 or not getattr(config, "MULTISCALE", False):
                 return score >= threshold, loc
             # 缩放后仍以原模板中心为基准，兼容调用方的中心偏移量。
@@ -133,7 +163,7 @@ def find(screen, name, threshold=0.85):
                 for ratio in (0.95, 1.05, 0.90, 1.10):
                     size = round(w * ratio), round(h * ratio)
                     candidate = source.resize(size, Image.Resampling.LANCZOS)
-                    value, (x, y) = ncc(screen, candidate)
+                    value, (x, y) = frame.match(candidate)
                     if value > score:
                         score = value
                         loc = (x + round((size[0]-w)/2), y + round((size[1]-h)/2))

@@ -59,6 +59,53 @@ class AndroidTest(unittest.TestCase):
         self.assertNotIn("secret-device-id", str(result))
         self.assertFalse(list(self.root.iterdir()))
 
+    def test_unauthorized(self):
+        result = Mock(
+            returncode=0, stdout="List of devices attached\nexample\tunauthorized\n"
+        )
+        with patch.object(device.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "未授权"):
+                device._serials()
+            result.returncode = 1
+            with self.assertRaisesRegex(RuntimeError, "ADB 服务"):
+                device._serials()
+
+    def test_failed_identity_not_cached(self):
+        with (
+            patch.object(device, "ACTIVE", True),
+            patch.object(device, "SERIAL", None),
+            patch.object(device, "_serial", return_value="other"),
+            patch.object(portable, "identity", side_effect=RuntimeError("offline")),
+        ):
+            with self.assertRaises(RuntimeError):
+                device.serial()
+            self.assertIsNone(device.SERIAL)
+
+    def test_partial_restore(self):
+        import json
+
+        path = self.root / "restore.json"
+        path.write_text(
+            json.dumps({"id": "a", "changes": {"ime": "orig/.Ime", "density": "reset"}})
+        )
+        current = {"ime": "orig/.Ime", "density": "240"}
+        with (
+            patch.object(portable, "identity", return_value="a"),
+            patch.object(portable, "snapshot", return_value={"original": current}),
+            patch.object(
+                portable, "update", side_effect=RuntimeError("offline")
+            ) as update,
+        ):
+            with self.assertRaises(RuntimeError):
+                portable.restore("one")
+            self.assertEqual(
+                json.loads(path.read_text())["changes"], {"density": "reset"}
+            )
+            current.update(ime="user/.Ime", density="reset")
+            portable.restore("one")
+            update.assert_called_once_with("one", "density", "reset")
+            self.assertFalse(path.exists())
+
     def test_multiple(self):
         for online in ([], ["one", "two"]):
             with self.assertRaises(RuntimeError):
@@ -161,6 +208,27 @@ class AndroidTest(unittest.TestCase):
             self.assertEqual(state["original"], old)
             self.assertFalse((self.root / "restore.json").exists())
 
+    def test_ncc_reference(self):
+        import numpy as np
+
+        rng = np.random.default_rng(22)
+        path = self.root / "frame.png"
+        frame = rng.integers(0, 256, (31, 35), dtype=np.uint8)
+        Image.fromarray(frame).save(path)
+        for shape in [(3, 4), (8, 7), (31, 35)]:
+            tpl = rng.integers(0, 256, shape, dtype=np.uint8)
+            windows = np.lib.stride_tricks.sliding_window_view(frame, shape)
+            centered = windows - windows.mean(axis=(-1, -2), keepdims=True)
+            expected = (centered * (tpl - tpl.mean())).mean(axis=(-1, -2)) / (
+                windows.std(axis=(-1, -2)) * tpl.std()
+            )
+            score, pos = vision.ncc(path, Image.fromarray(tpl))
+            self.assertAlmostEqual(score, expected.max(), places=10)
+            self.assertEqual(
+                pos, np.unravel_index(expected.argmax(), expected.shape)[::-1]
+            )
+        self.assertLess(vision.ncc(path, Image.new("L", (5, 5)))[0], 0)
+
     def test_scaled_icons(self):
         path = self.root / "screen.png"
         templates = list(vision.LOCAL_TEMPLATE_DIR.glob("*.png"))
@@ -188,6 +256,25 @@ class AndroidTest(unittest.TestCase):
 
 
 class ExecutionTest(unittest.TestCase):
+    @unittest.skipUnless(__import__("sys").platform == "linux", "Docker runner")
+    def test_restore_without_cached_serial(self):
+        import runner
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(config, "DATA_DIR", Path(tmp)),
+            patch.object(device, "SERIAL", None),
+            patch.object(config, "DEVICE_SERIAL", ""),
+            patch.object(device, "_serials", return_value=[]) as online,
+            patch.object(portable, "restore") as restore,
+        ):
+            (Path(tmp) / "restore.json").write_text("{}")
+            self.assertEqual(runner.finish_settings(0, "done")[0], 1)
+            restore.assert_not_called()
+            online.return_value = ["reconnected"]
+            self.assertEqual(runner.finish_settings(3, "cancelled"), (3, "cancelled"))
+            restore.assert_called_once_with("reconnected")
+
     @unittest.skipUnless(__import__("sys").platform == "linux", "Docker runner")
     def test_three_failures_after_success(self):
         import runner

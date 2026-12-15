@@ -168,6 +168,11 @@ def restore(serial):
         except Exception:
             failed.append(name)
     if failed:
+        # 已恢复的设置不再重复写入，以免用户后续手动更改被覆盖。
+        data["changes"] = {k: data["changes"][k] for k in failed}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
         raise RuntimeError("恢复未完成，记录已保留：" + ", ".join(failed))
     path.unlink()
 
@@ -177,7 +182,8 @@ def prepare(serial):
     bound = config.DATA_DIR / "device.id"
     if bound.exists() and bound.read_text() != key:
         raise RuntimeError("设备与首次绑定不一致")
-    restore(serial)
+    if (config.DATA_DIR / "restore.json").exists():
+        raise RuntimeError("请先恢复上次运行的手机设置")
     if locked(serial):
         raise RuntimeError("请先手动解锁手机")
     state = snapshot(serial)

@@ -109,6 +109,7 @@ def acquire_lock():
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fh
     except BlockingIOError:
+        fh.close()
         return None
 
 
@@ -165,6 +166,19 @@ def run_one(task, items, before_today, conn, run_id):
     return before_today, ok and delta > 0
 
 
+def finish_settings(result, note):
+    """断线重置了设备缓存时，只在已在线的目标上恢复，不主动重新配对。"""
+    pending = config.DATA_DIR / "restore.json"
+    if not pending.exists():
+        return result, note
+    try:
+        serial = portable.select(device._serials())
+        portable.restore(serial)
+    except Exception:
+        return 1, "设置待恢复，请连接原手机并点击「恢复设置」。" + (note if result else "")
+    return result, note
+
+
 def main():
     global JSON_MODE
     parser = argparse.ArgumentParser()
@@ -182,6 +196,9 @@ def main():
         emit({"t": "error", "msg": "已有任务在运行"})
         return 2
 
+    if (config.DATA_DIR / "restore.json").exists():
+        emit({"t": "error", "msg": "请先在控制台恢复上次运行的手机设置"})
+        return 1
     _register()
     conn = db()
     started = now()
@@ -203,11 +220,7 @@ def main():
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if device.SERIAL and (config.DATA_DIR / "restore.json").exists():
-            try:
-                portable.restore(device.SERIAL)
-            except Exception:
-                result, note = 1, "设备设置未完全恢复，请重新连接原手机并使用恢复设置"
+        result, note = finish_settings(result, note)
     phase = {0: "done", 1: "error", 2: "partial", 3: "cancelled"}[result]
     conn.execute("UPDATE runs SET ended_at=?,ok=?,note=? WHERE id=?",
                  (now(), int(result == 0), note, run_id))
