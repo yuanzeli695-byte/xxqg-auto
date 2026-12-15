@@ -135,7 +135,7 @@ def run_one(task, items, before_today, conn, run_id):
     device.ensure_resolution()
 
     # 按单项分数算增量：积分有延迟，用今日总分会把上一任务的分数记到这一项
-    before_item = score.read_items(force=True).get(task.name, (0, 0))[0]
+    before_pair = score.read_items(force=True).get(task.name) or items.get(task.name)
     try:
         ok = task.run()
     except Exception:
@@ -143,17 +143,21 @@ def run_one(task, items, before_today, conn, run_id):
         emit({"t": "log", "msg": f"    异常：{note}"})
 
     elapsed = int(time.time() - t0)
-    if ok:
-        items_after = score.read_items(force=True)
-        after_item = items_after.get(task.name, (0, 0))[0]
-        delta = after_item - before_item
-        after = score.read().get("today")
-        if after is not None:
-            before_today = after
-        if delta <= 0:
+    # 已有效观看的内容在后续切换频道失败时仍可能计分。区分流程状态与实际增量。
+    if not ok:
+        note = note or "流程未走完"
+    items_after = score.read_items(force=True)
+    after_pair = items_after.get(task.name)
+    if before_pair and after_pair:
+        delta = max(0, after_pair[0] - before_pair[0])
+        items.update(items_after)
+        if not delta:
             note = note or "未计分"
     else:
-        note = note or "流程未走完"
+        note = note or "无法核实单项分数"
+    after = score.read().get("today")
+    if after is not None:
+        before_today = after
 
     conn.execute(
         "INSERT INTO results(run_id,task,started_at,ended_at,ok,delta,note) VALUES(?,?,?,?,?,?,?)",

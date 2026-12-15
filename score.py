@@ -62,13 +62,64 @@ def ensure_center():
 open_center = ensure_center
 
 
+def _parse_center(xml):
+    """只使用完整的积分中心控件树，忽略不完整的加载帧。"""
+    from xml.etree import ElementTree
+    start = xml.index("<hierarchy")
+    end = xml.rindex("</hierarchy>") + len("</hierarchy>")
+    root = ElementTree.fromstring(xml[start:end])
+    values = [(n.get("text") or n.get("content-desc") or "").replace(" ", "")
+              for n in root.iter("node") if n.get("package") == config.PKG]
+    values = [v for v in values if v]
+    index = values.index("成长总积分")
+    total = int(values[index + 1])
+    today = next(int(m[1]) for v in values if (m := re.fullmatch(r"今日已累积(\d+)积分", v)))
+    items = {}
+    name = None
+    for v in values[index:]:
+        if v.removeprefix("我要") in config.CAPS:
+            name = v.removeprefix("我要")
+        elif name and (match := re.fullmatch(r"(\d+)分/(\d+)分", v)):
+            cur, cap = map(int, match.groups())
+            if cap != config.CAPS[name] or cur > cap:
+                raise ValueError("积分上限不匹配")
+            items[name] = (cur, cap)
+            name = None
+    if items.keys() != config.CAPS.keys() or sum(cur for cur, cap in items.values()) != today:
+        raise ValueError("积分项不完整")
+    return {"total": total, "today": today, "raw": f"{total},{today}"}, items
+
+
+def _local_center():
+    if not any(key in device.activity() for key in ("Window2Activity", "CommonWebViewActivity")):
+        return None
+    for attempt in range(3):
+        try:
+            xml = device.sh("exec-out", "uiautomator", "dump", "/dev/tty", timeout=15, retry=0)
+            data, items = _parse_center(xml.decode(errors="ignore"))
+            break
+        except Exception:
+            if attempt == 2:
+                return None
+            time.sleep(.6)
+    _cache.update(ts=time.time(), data=data, items=items, items_ts=time.time())
+    return data, items
+
+
 def read(force=False) -> dict:
     """返回 {"total": int|None, "today": int|None, "raw": str}。"""
     if not force and time.time() - _cache["ts"] < CACHE_TTL and _cache["data"]:
         return _cache["data"]
     try:
-        ensure_center()
+        local = _local_center()
+        if local is None:
+            ensure_center()
+            local = _local_center()
+        if local:
+            return local[0]
         shot = device.wait_stable("score")
+        if not vision.find(shot, "积分规则.png", 0.85)[0]:
+            raise RuntimeError("页面变化，无法核分")
         raw = vision.ask(shot, PROMPT, model=vision.MODEL_SMART)
         nums = re.findall(r"-?\d+", raw)
         data = {"total": None, "today": None, "raw": raw}
@@ -105,7 +156,12 @@ def read_items(force=False) -> dict:
 
     merged = {}
     try:
-        ensure_center()
+        local = _local_center()
+        if local is None:
+            ensure_center()
+            local = _local_center()
+        if local:
+            return local[1]
         for i in range(3):
             shot = device.wait_stable(f"items{i}")
             part = _parse_json(vision.ask(shot, ITEMS_PROMPT, model=vision.MODEL_SMART))

@@ -4,6 +4,7 @@ MaaXuexi 在新版应用上会反复按返回把应用退出，分数不再增�
 所以这层改用最朴素的 adb 操作：打开一篇 → 滚动几分钟 → 返回 → 下一篇。
 """
 import time
+import subprocess
 
 import device
 from tasks import Task
@@ -19,14 +20,13 @@ class Reading(Task):
         import score
         return not score.full(items, self.name)
 
-    def run(self) -> bool:
+    def run(self, skip_pages=8) -> bool:
         import score
-        before = score.read_items(force=True).get(self.name, (0, 0))[0]
         device.home()
         # 首页信息流顺序当天固定，上一轮读过的文章再读一遍不计分。
         # 开局先往下拨几屏，跳过当天已经读过的那几屏——同一天补跑时
         # 4 屏不够（14 篇只涨 9 分），这里按当天已跑过的轮次再多拨一些。
-        for _ in range(8):
+        for _ in range(skip_pages):
             device.swipe(360, 950, 360, 500, 400)
             time.sleep(1.2)
 
@@ -42,7 +42,14 @@ class Reading(Task):
             misses = 0
             deadline = time.time() + READ_SECONDS
             while time.time() < deadline:
-                device.swipe(360, 900, 360, 420, 500)
+                try:
+                    device.swipe(360, 900, 360, 420, 500)
+                except subprocess.TimeoutExpired:
+                    # 触摸可能已经送达，不重发。重新核验原设备和文章页面。
+                    device.ensure_resolution()
+                    if not any(k in device.activity() for k in ("Window2Activity", "CommonWebViewActivity")):
+                        raise RuntimeError("滑动超时后页面已改变，停止阅读") from None
+                    print("    滑动超时，已确认仍在文章页")
                 time.sleep(8)
             device.key(4)
             time.sleep(2)
@@ -53,6 +60,7 @@ class Reading(Task):
                 time.sleep(1.0)
             time.sleep(0.5)
             done += 1
+            print(f"    已完成阅读 {done} 篇")
 
             # 读分要切走文章页，模型抖动时一次能卡几分钟，别每篇都查
             if done % 3 == 0:

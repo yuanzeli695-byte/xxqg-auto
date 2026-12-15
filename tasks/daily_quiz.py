@@ -91,7 +91,7 @@ class DailyQuiz(Task):
                     break
                 continue
             misses = 0
-            if not self._submit():
+            if not (self._submit(final=True) if i == 5 else self._submit()):
                 print("    提交未成功，停止当前轮次")
                 break
             answered += 1
@@ -288,7 +288,7 @@ class DailyQuiz(Task):
                 int(w * 0.79), int(h * 0.18), int(w * 0.86), int(h * 0.24),
             ))).copy()
 
-    def _submit(self):
+    def _submit(self, final=False):
         """仅点页顶按钮，并在题号区域确实变化后计为完成。"""
         shot = self._continue_quiz(device.wait_stable("submit_probe"))
         before = self._progress_marker(shot)
@@ -321,6 +321,13 @@ class DailyQuiz(Task):
                 print("    再次出现退出弹窗，停止本轮")
                 return False
 
+        if final:
+            done, (fx, fy) = vision.find(shot, "答题完成.png", 0.94)
+            if done and fx >= width * .65 and fy < height * .16:
+                device.tap(fx + 73, fy + 36)
+                time.sleep(2)
+                result = device.wait_stable("quiz_result")
+                return not vision.find(result, "答题完成.png", 0.94)[0] and not self._exit_dialog(result)[0]
         hit, (x, y) = vision.find(shot, "下一题.png", 0.90)
         if hit and x >= width * 0.65 and y < height * 0.16:
             device.tap(x + 63, y + 36)

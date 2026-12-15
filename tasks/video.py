@@ -14,8 +14,7 @@ WATCH_SECONDS = 70
 SPOTS = ((360, 520), (360, 878))     # 同一屏里大卡片和第二条文字行，实测都能进视频页
 # 顶部频道栏。跳过「看电视」——那一栏是直播墙，点「点击播放」直接在页内播，
 # 不跳 Window2Activity，下面靠 Activity 判断是否进视频的检测就永远失败。
-CHANNEL_X = (72, 185, 302, 517, 620)
-CHANNEL_Y = 195
+CHANNELS = ("全部", "视野", "联播频道", "学习新视界", "奋斗新时代")
 
 
 class Video(Task):
@@ -26,7 +25,7 @@ class Video(Task):
         import score
         return not score.full(items, self.name)
 
-    def run(self) -> bool:
+    def run(self, start_channel=0) -> bool:
         import score
         device.home()
 
@@ -34,7 +33,7 @@ class Video(Task):
         misses = 0
         # 5 个频道 × 2 段。某个频道点不进去只是少一段，不该让整项停下——
         # 之前连续三次失败就 break，结果凌晨那轮只跑到第 3 个频道就结束了。
-        for i in range(10):
+        for i in range(start_channel * 2, len(CHANNELS) * 2):
             if not self._open_tv(i // 2):
                 misses += 1
                 if misses >= 4:
@@ -57,6 +56,7 @@ class Video(Task):
             device.key(4)
             time.sleep(2)
             done += 1
+            print(f"    已完成观看 {done} 段")
 
             if done % 2 == 0:
                 cur = score.read_items(force=True).get(self.name, (0, 0))[0]
@@ -86,8 +86,13 @@ class Video(Task):
         device.tap(518, device.from_bottom(43))
         time.sleep(4)
         device.wait_stable("tv")
-        if channel:
-            device.tap(CHANNEL_X[channel % len(CHANNEL_X)], CHANNEL_Y)
+        label = CHANNELS[channel % len(CHANNELS)]
+        # 应用返回时可能保留「联播频道」，子频道只在第一频道里可见。
+        if label in ("全部", "学习新视界", "奋斗新时代"):
+            device.tap_control({"第一频道"})
+            time.sleep(2)
+        if label != "全部":
+            device.tap_control({label})
             time.sleep(4)
             device.wait_stable("tv")
         return "HomeActivity" in device.activity()

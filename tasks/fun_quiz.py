@@ -222,9 +222,13 @@ class FunQuiz(Task):
         deadline = time.time() + PLAY_SECONDS
 
         while time.time() < deadline:
-            shot = device.wait_stable("fun_q")
+            live = kind in ("双人对战", "四人赛") and device.ACTIVE is True
+            shot = device.shot("fun_q") if live else device.wait_stable("fun_q")
+            rows = vision.option_rows(shot) if live else []
 
-            tpl = _is_result_page(shot)
+            if live and not rows and vision.find(shot, "对战状态异常.png", .94)[0]:
+                raise RuntimeError("应用提示游戏状态异常，已停止对战")
+            tpl = None if rows else _is_result_page(shot)
             if tpl:
                 if answered == 0 and restarts < MAX_RESTARTS:
                     self._tap_continue(shot, tpl)
@@ -235,7 +239,7 @@ class FunQuiz(Task):
                 print("    本局结算")
                 return answered
 
-            ys = self._options(shot)
+            ys = list(enumerate(rows)) if rows else self._options(shot)
             if not ys:
                 # 没有选项、也不是结算页：匹配中或「挑战结束」弹窗
                 if _is_brown(_px(shot, 507, 915)) and not revived:
@@ -247,7 +251,9 @@ class FunQuiz(Task):
                 time.sleep(2)
                 continue
 
-            raw = vision.ask(shot, SEQ_PROMPT, model=vision.MODEL_FAST, timeout=20)
+            if live and len(ys) < 2:
+                continue
+            raw = vision.ask(shot, SEQ_PROMPT, model=vision.MODEL_FAST, timeout=20, tries=1 if live else 3)
             idx = _parse_choice(raw)        # 1 起的序号，None 表示解析不出
             if idx is None:
                 print(f"    [答题] 模型输出无法解析 raw={raw[:40]!r}")
@@ -273,6 +279,11 @@ class FunQuiz(Task):
                 continue
 
             print(f"    [答题] 共{len(ys)}项 模型={raw[:20]!r} 点第{idx}个")
+            if live:
+                check = device.shot("fun_verify")
+                if device._region_hash(shot) != device._region_hash(check):
+                    print("    题面已变化，跳过过期答案")
+                    continue
             device.tap(OPTION_X, hit_y[0])
             answered += 1
             time.sleep(1.2)

@@ -19,7 +19,9 @@ def scroll_top(times=8):
 
 def scan(template, scans=8, threshold=0.85):
     """回顶后逐屏向下扫描，返回 (截图, (x, y))；找不到返回 (None, (0, 0))。"""
-    scroll_top()
+    initial = device.shot("center_start")
+    if not vision.find(initial, "积分规则.png", 0.85)[0]:
+        scroll_top()
     for i in range(scans):
         shot = device.wait_stable(f"scan{i}")
         hit, loc = vision.find(shot, template, threshold)

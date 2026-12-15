@@ -160,7 +160,11 @@ def find(screen, name, threshold=0.85):
             base_score, base_loc = score, loc
             with Image.open(tpl) as source:
                 w, h = source.size
-                for ratio in (0.95, 1.05, 0.90, 1.10):
+                density = getattr(config, "TEMPLATE_DENSITY", 1.0)
+                ratios = (0.95, 1.05, 0.90, 1.10)
+                if abs(density - 1) > .02:
+                    ratios = (density,) + ratios
+                for ratio in ratios:
                     size = round(w * ratio), round(h * ratio)
                     candidate = source.resize(size, Image.Resampling.LANCZOS)
                     value, (x, y) = frame.match(candidate)
@@ -264,3 +268,19 @@ def find_options(screen, x=360, y0=380, y1=None):
         if len(cur) > len(best):
             best = list(cur)
     return best
+
+def option_rows(screen):
+    """跨列统计长边框，避免选项文字正好落在中轴时漏掉整行。"""
+    with Image.open(screen) as image:
+        band = np.asarray(image.convert("RGB"),dtype=np.int16)[380:-105,110:610]
+    gray = ((band.min(axis=2)>=213) & (band.max(axis=2)<253)
+            & (np.ptp(band,axis=2)<16))
+    rows = np.flatnonzero(gray.mean(axis=1) > .68)
+    borders = [float(group.mean()) + 380 for group in np.split(rows, np.where(np.diff(rows)>1)[0]+1)
+               if 0 < len(group) <= 7]
+    pairs = [(a,b) for a,b in zip(borders,borders[1:]) if 72 <= b-a <= 150]
+    if not 2 <= len(pairs) <= 6:
+        return []
+    if any(not 7 <= c-b <= 60 for (_,b),(c,_) in zip(pairs,pairs[1:])):
+        return []
+    return [round((a+b)/2) for a,b in pairs]

@@ -262,6 +262,14 @@ class DailyQuizTextTests(unittest.TestCase):
             self.assertFalse(self.quiz._submit())
         self.device.tap.assert_not_called()
 
+    def test_final_confirm_and_finish(self):
+        self.device.wait_stable.return_value = TODAY
+        with patch.object(subject.vision, "find", side_effect=[
+            (True, (555, 110)), (True, (545, 64)), (False, (0,0)),
+        ]), patch.object(self.quiz, "_exit_dialog", return_value=(False, (0,0))):
+            self.assertTrue(self.quiz._submit(final=True))
+        self.assertEqual(self.device.tap.call_args_list,[call(615,144),call(618,100)])
+
     def test_submit_with_unchanged_question_is_not_completed(self):
         self.device.wait_stable.return_value = TODAY
         with patch.object(subject.vision, "find", side_effect=[

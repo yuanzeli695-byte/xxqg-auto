@@ -200,11 +200,14 @@ class AndroidTest(unittest.TestCase):
         with (
             patch.object(device, "HEIGHT", 1600),
             patch.object(center, "scroll_top"),
+            patch.object(device, "shot", return_value="start"),
             patch.object(device, "wait_stable", side_effect=["first", "second"]),
             patch.object(device, "swipe") as swipe,
             patch.object(center.time, "sleep"),
             patch.object(
-                vision, "find", side_effect=[(True, (52, 1510)), (True, (52, 706))]
+                vision,
+                "find",
+                side_effect=[(True, (52, 644)), (True, (52, 1510)), (True, (52, 706))],
             ),
         ):
             self.assertEqual(center.scan("每日答题.png"), ("second", (52, 706)))
@@ -316,10 +319,20 @@ class AndroidTest(unittest.TestCase):
             )
         self.assertLess(vision.ncc(path, Image.new("L", (5, 5)))[0], 0)
 
+    def test_density_scaled_option(self):
+        with Image.open(vision.LOCAL_TEMPLATE_DIR / "A.png") as template:
+            frame = Image.new("RGB", (720, 1600), "white")
+            frame.paste(template.resize((53, 51)), (82, 1245))
+            frame.save(self.root / "native.png")
+        with patch.object(config, "TEMPLATE_DENSITY", 4 / 3, create=True):
+            hit, (x, y) = vision.find(self.root / "native.png", "A.png")
+            self.assertTrue(hit)
+            self.assertLessEqual(abs(x - 88) + abs(y - 1251), 2)
+
     def test_scaled_icons(self):
         path = self.root / "screen.png"
         templates = list(vision.LOCAL_TEMPLATE_DIR.glob("*.png"))
-        self.assertEqual(len(templates), 19)
+        self.assertEqual(len(templates), 21)
         for tpl in templates:
             with Image.open(tpl) as image:
                 for ratio in (0.9, 0.95, 1, 1.05, 1.1):

@@ -12,9 +12,23 @@ import config
 
 
 def query(serial, *args):
-    result = subprocess.run(
-        ["adb", "-s", serial, *args], capture_output=True, timeout=12
-    )
+    readonly = args[:2] in (
+        ("shell", "getprop"),
+        ("shell", "dumpsys"),
+        ("shell", "pm"),
+        ("shell", "settings"),
+        ("exec-out", "screencap"),
+    ) or (args[:2] == ("shell", "wm") and len(args) == 3)
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["adb", "-s", serial, *args], capture_output=True, timeout=12
+            )
+            break
+        except subprocess.TimeoutExpired:
+            if not readonly or attempt:
+                raise RuntimeError("设备查询超时，请检查无线连接") from None
+            time.sleep(0.6)
     if result.returncode:
         raise RuntimeError("设备查询失败，请检查调试授权和连接")
     return result.stdout

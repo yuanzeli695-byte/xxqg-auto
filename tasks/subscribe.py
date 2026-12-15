@@ -12,10 +12,6 @@ import device
 import score
 from tasks import Task, center
 
-# 左侧分类栏的「待订阅」：只筛未订阅的号，否则整页都是「已订阅」，
-# 唯一一个红按钮还常常被底部导航挡住（实测点两次一分没拿到）
-PENDING_TAB = (62, 370)
-
 
 def _red_button_rows(png):
     """找出右侧栏里所有红色「订阅」按钮的 y 中心。
@@ -48,24 +44,30 @@ class Subscribe(Task):
         return not score.full(items, self.name)
 
     def run(self) -> bool:
+        current = score.read_items(force=True).get(self.name)
+        if not current or current[0] >= self.cap:
+            print("    订阅已满或无法确认额度，跳过")
+            return False
+        remaining = self.cap - current[0]
         score.ensure_center()
         if not self._open_page():
             print("    未找到订阅入口")
             return False
         # 切到「待订阅」分类，右侧列出来的全都是还没订的号
-        device.tap(*PENDING_TAB)
+        device.tap_control({"待订阅"})
         time.sleep(3)
 
         tapped = 0
         for _ in range(3):
             shot = device.wait_stable("subpage")
             for y in _red_button_rows(shot):
-                if tapped >= 2:
+                if tapped >= remaining:
                     break
                 device.tap_control({"订阅", "+订阅"}, row=y)
                 tapped += 1
                 time.sleep(2)
-            if tapped >= 2:
+                break
+            if tapped >= remaining:
                 break
             device.swipe(360, 1000, 360, 400, 400)
             time.sleep(2)

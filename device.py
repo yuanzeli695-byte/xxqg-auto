@@ -208,6 +208,7 @@ def from_bottom(distance):
 def configure_viewport(view):
     global SCALE, HEIGHT, PHYSICAL, DPI
     SCALE, HEIGHT, PHYSICAL, DPI = view
+    config.TEMPLATE_DENSITY = DPI / (240 * SCALE)
 
 
 
@@ -338,6 +339,21 @@ def open_score():
     if y >= HEIGHT * .25 or "HomeActivity" not in activity():
         raise RuntimeError("首页积分入口位置异常")
     tap(x, y)
+
+
+def focus_comment():
+    """输入法切换后仅点按本应用内唯一空白评论框。"""
+    import re
+    from xml.etree import ElementTree
+    _guard()
+    xml = sh("exec-out", "uiautomator", "dump", "/dev/tty", timeout=15, retry=0).decode(errors="ignore")
+    root = ElementTree.fromstring(xml[xml.index("<hierarchy"):xml.rindex("</hierarchy>")+12])
+    fields = [n for n in root.iter("node") if "EditText" in n.get("class","")
+              and n.get("package")==PKG and n.get("enabled")=="true"]
+    if len(fields)!=1 or fields[0].get("text", "") not in ("", "好观点将会被优先展示"):
+        raise RuntimeError("无法确认空白评论框，停止输入")
+    left, top, right, bottom = map(int, re.findall(r"\d+",fields[0].get("bounds","")))
+    tap((left+right)/(2*SCALE),(top+bottom)/(2*SCALE))
 
 
 def tap_control(labels, row=None, expected_text=None):

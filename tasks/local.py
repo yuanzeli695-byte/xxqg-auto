@@ -2,13 +2,30 @@
 import time
 
 from PIL import Image
+import numpy as np
+from scipy import ndimage
 
 import device
 import vision
 from tasks import Task, center
 
-PLATFORM_X = 72              # 本地频道页第一个圆形入口（当前地区的平台）
-PLATFORM_Y = 360
+def platform_center(shot):
+    """按同排的圆形平台图标定位首项，避免点击切换地区或广告。"""
+    with Image.open(shot) as im:
+        rgb = np.asarray(im.convert("RGB"))
+    mask = np.min(rgb[290:555], axis=2) < 220
+    labels, _ = ndimage.label(ndimage.binary_closing(mask, iterations=3))
+    icons = []
+    for ys, xs in ndimage.find_objects(labels):
+        w, h = xs.stop-xs.start, ys.stop-ys.start
+        if 58 <= w <= 110 and 58 <= h <= 110 and abs(w-h) <= 14:
+            icons.append(((xs.start+xs.stop)//2, 290+(ys.start+ys.stop)//2))
+    for x, y in sorted(icons):
+        if 48 <= x <= 134 and sum(abs(y-b) < 12 for a,b in icons) >= 3:
+            return x,y
+    return None
+
+
 class LocalChannel(Task):
     name = "本地频道"
     cap = 1
@@ -40,7 +57,12 @@ class LocalChannel(Task):
             device.tap(dx + tw * 0.27, dy + th * 0.67)     # 左侧「取消」
             time.sleep(2)
             print("    已关闭地区切换提示")
-        device.tap(PLATFORM_X, PLATFORM_Y)
+            shot = device.wait_stable("local_confirm")
+        icon = platform_center(shot)
+        if icon is None:
+            print("    无法确认本地平台入口")
+            return False
+        device.tap(*icon)
         time.sleep(6)
 
         # 本地频道不额外订阅账号。
