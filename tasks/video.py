@@ -83,7 +83,7 @@ class Video(Task):
                 device.home()
             except Exception:
                 return False
-        device.tap(518, 1237)
+        device.tap(518, device.from_bottom(43))
         time.sleep(4)
         device.wait_stable("tv")
         if channel:

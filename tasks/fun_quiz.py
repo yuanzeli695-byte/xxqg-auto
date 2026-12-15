@@ -11,7 +11,6 @@
 import datetime
 import re
 import time
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -200,9 +199,9 @@ class FunQuiz(Task):
             time.sleep(5)
             return "双人对战"
 
-        px = _px(shot, 360, 1142)
+        px = _px(shot, 360, device.from_bottom(138))
         if px[0] > 200 and px[1] < 140 and px[2] < 160:
-            device.tap(360, 1142)          # 四人赛
+            device.tap(360, device.from_bottom(138))          # 四人赛
             time.sleep(6)
             return "四人赛"
 
@@ -261,7 +260,7 @@ class FunQuiz(Task):
                 # 长题目会把 C/D 顶出屏幕下缘（每日答题同款坑）：
                 # 字母最靠下还只认出前面几个，先滚一屏再找一次
                 letter_ys = [y for _, y in ys]
-                if letter_ys and max(letter_ys) > 1100:
+                if letter_ys and max(letter_ys) > device.from_bottom(180):
                     device.swipe(360, 1000, 360, 700, 400)
                     time.sleep(1.5)
                     hit_y = [y for i, y in self._options(
@@ -278,7 +277,7 @@ class FunQuiz(Task):
             answered += 1
             time.sleep(1.2)
 
-        device.tap(193, 1224)
+        device.tap(193, device.from_bottom(56))
         return answered
 
     def _tap_continue(self, shot, tpl):
@@ -295,7 +294,7 @@ class FunQuiz(Task):
             device.tap(x + w // 2, y + h // 2)
             return
         # 兜底：四人赛结算页是左蓝右粉两个按钮，继续挑战在左边
-        device.tap(193, 1224)
+        device.tap(193, device.from_bottom(56))
 
     def _options(self, shot):
         """返回 [(序号, y)] 列表，序号 0/1/2/3 对应 A/B/C/D，y 是按钮中心。

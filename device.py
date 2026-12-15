@@ -196,6 +196,21 @@ def reset():
 
 
 SCALE = 1.0
+HEIGHT = 1280
+PHYSICAL = (720, 1280)
+DPI = 240
+
+
+def from_bottom(distance):
+    return HEIGHT - distance
+
+
+def configure_viewport(view):
+    global SCALE, HEIGHT, PHYSICAL, DPI
+    SCALE, HEIGHT, PHYSICAL, DPI = view
+
+
+
 ACTIVE = False
 
 
@@ -252,10 +267,10 @@ def shot(name="shot") -> Path:
             with Image.open(path) as im:
                 im.load()
                 if ACTIVE:
-                    if im.size != (round(720*SCALE), round(1280*SCALE)):
+                    if im.size != PHYSICAL:
                         raise RuntimeError("截图尺寸变化")
                     if SCALE != 1:
-                        im.resize((720, 1280), Image.Resampling.LANCZOS).save(path)
+                        im.resize((720, HEIGHT), Image.Resampling.LANCZOS).save(path)
             return path
         except Exception as exc:
             last = exc
@@ -264,9 +279,9 @@ def shot(name="shot") -> Path:
 
 
 def _point(x, y):
-    if not 0 <= x < 720 or not 0 <= y < 1280:
+    if not 0 <= x < 720 or not 0 <= y < HEIGHT:
         raise RuntimeError("坐标越界")
-    return round(x * SCALE), round(y * SCALE)
+    return min(round(x * SCALE), PHYSICAL[0]-1), min(round(y * SCALE), PHYSICAL[1]-1)
 
 
 def _guard():
@@ -274,13 +289,14 @@ def _guard():
     if not ACTIVE or portable.identity(serial()) != (config.DATA_DIR / "device.id").read_text():
         raise RuntimeError("尚未通过设备检查")
     size, _ = portable.parse_wm(sh("shell", "wm", "size").decode(), "size")
-    if size != f"{round(720*SCALE)}x{round(1280*SCALE)}":
+    density, _ = portable.parse_wm(sh("shell", "wm", "density").decode(), "density")
+    if size != f"{PHYSICAL[0]}x{PHYSICAL[1]}" or int(density) != DPI:
         raise RuntimeError("屏幕尺寸已改变，停止点击")
     if PKG + "/" not in activity():
         raise RuntimeError("目标应用不在前台，停止点击")
 
 
-def control_center(xml, labels, row=None, expected_text=None):
+def control_center(xml, labels, row=None, expected_text=None, resource=None):
     """只接受目标应用内唯一可见且启用的控件。"""
     import re
     from xml.etree import ElementTree
@@ -295,17 +311,33 @@ def control_center(xml, labels, row=None, expected_text=None):
             continue
         if node.get("text") == expected_text and "EditText" in node.get("class", ""):
             has_text = True
-        if not any(node.get(k, "").replace(" ", "") in labels for k in ("text", "content-desc")):
+        if resource is not None:
+            if (node.get("resource-id") != PKG + ":id/" + resource
+                    or node.get("clickable") != "true"):
+                continue
+        elif not any(node.get(k, "").replace(" ", "") in labels for k in ("text", "content-desc")):
             continue
         bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
         if not bounds:
             continue
         left,t,r,b = (int(v) / SCALE for v in bounds.groups())
-        if 0 <= left < r <= 720 and 0 <= t < b <= 1280 and (row is None or t <= row <= b):
+        if 0 <= left < r <= 720.001 and 0 <= t < b <= PHYSICAL[1] / SCALE + .001 and (row is None or t <= row <= b):
             matches.add(((left+r)/2, (t+b)/2))
     if len(matches) != 1 or not has_text:
         raise RuntimeError("控件或内容无法唯一确认，停止点击")
     return matches.pop()
+
+
+def open_score():
+    """首页积分入口按控件标识定位，长屏不使用旧机型的坐标。"""
+    _guard()
+    if "HomeActivity" not in activity():
+        raise RuntimeError("请先回到应用首页")
+    xml = sh("exec-out", "uiautomator", "dump", "/dev/tty", timeout=15, retry=0)
+    x, y = control_center(xml.decode(errors="replace"), set(), resource="ll_comm_head_score")
+    if y >= HEIGHT * .25 or "HomeActivity" not in activity():
+        raise RuntimeError("首页积分入口位置异常")
+    tap(x, y)
 
 
 def tap_control(labels, row=None, expected_text=None):
@@ -445,12 +477,12 @@ def set_ime(which: str = "adb"):
 
 def preflight(verbose=True):
     import portable
-    global SCALE, ACTIVE
+    global ACTIVE
     reset()
     current = serial()
     if not portable.query(current, "shell", "pm", "path", PKG).startswith(b"package:"):
         raise RuntimeError("未找到目标应用")
-    SCALE = portable.prepare(current)
+    configure_viewport(portable.prepare(current))
     ACTIVE = True
     home()
     ensure_resolution()
@@ -459,7 +491,7 @@ def preflight(verbose=True):
 
 def ensure_resolution():
     import portable
-    if not ACTIVE or portable.verify(serial()) != SCALE:
+    if not ACTIVE or portable.verify(serial()) != (SCALE, HEIGHT, PHYSICAL, DPI):
         raise RuntimeError("屏幕配置已变化")
     return False
 

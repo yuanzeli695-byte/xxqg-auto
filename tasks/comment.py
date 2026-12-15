@@ -12,8 +12,8 @@ COMMENTS = [
     "读完了，收获很大，值得反复学习思考。",
 ]
 
-INPUT_BAR = (300, 1223)       # 文章页底部固定工具条上的「欢迎发表观点」
-INPUT_FOCUS = (300, 1180)     # 切到 ADBKeyboard 后键盘收起、输入条上移，重新聚焦点这里
+BAR_GAP = 57       # 文章页底部固定工具条上的「欢迎发表观点」
+FOCUS_GAP = 100     # 切到 ADBKeyboard 后键盘收起、输入条上移，重新聚焦点这里
 
 
 class Comment(Task):
@@ -39,7 +39,7 @@ class Comment(Task):
             time.sleep(0.8)
         time.sleep(1)
 
-        device.tap(*INPUT_BAR)
+        device.tap(300, device.from_bottom(BAR_GAP))
         time.sleep(3)
         text = random.choice(COMMENTS)
         try:
@@ -47,7 +47,7 @@ class Comment(Task):
             # 「发布」按钮一直是灰色禁用态。切完必须重新点一次输入框拿回焦点。
             device.set_ime("adb")
             time.sleep(1.5)
-            device.tap(*INPUT_FOCUS)
+            device.tap(300, device.from_bottom(FOCUS_GAP))
             time.sleep(1.5)
             device.text(text, switch_ime=False)
             time.sleep(2)

@@ -23,7 +23,8 @@ def scan(template, scans=8, threshold=0.85):
     for i in range(scans):
         shot = device.wait_stable(f"scan{i}")
         hit, loc = vision.find(shot, template, threshold)
-        if hit:
+        # 屏幕底端可能只露出标题，按钮还在下一屏。
+        if hit and loc[1] <= device.from_bottom(160):
             return shot, loc
         device.swipe(360, 1000, 360, 400, 350)
         time.sleep(1.2)

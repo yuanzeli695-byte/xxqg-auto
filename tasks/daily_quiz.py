@@ -352,7 +352,9 @@ class DailyQuiz(Task):
                  if (vision.LOCAL_TEMPLATE_DIR / n).exists()]
         ys = [loc[1] for name in names
               for hit, loc in [vision.find(shot, name, 0.80)] if hit]
-        need = ys and (max(ys) > 1150 or (len(ys) < 4 and max(ys) > 1000))
+        with Image.open(shot) as image:
+            height = image.height
+        need = ys and (max(ys) > height - 130 or (len(ys) < 4 and max(ys) > height - 280))
         if not need:
             return shot, shot
         device.swipe(360, 1000, 360, 700, 400)

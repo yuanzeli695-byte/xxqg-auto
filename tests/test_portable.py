@@ -54,7 +54,8 @@ class AndroidTest(unittest.TestCase):
 
         with patch.object(portable, "query", side_effect=fake):
             result = portable.inspect(["usb"])
-        self.assertEqual(result["显示适配"], "需要临时调整")
+        self.assertEqual(result["显示适配"], "可直接映射")
+        self.assertEqual(result["识别画面"], "720×1600（等比）")
         self.assertEqual(result["方向与截图"], "一致")
         self.assertNotIn("secret-device-id", str(result))
         self.assertFalse(list(self.root.iterdir()))
@@ -128,17 +129,99 @@ class AndroidTest(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             portable.parse_wm("permission denied", "size")
-        self.assertIsNone(portable.scale_for(dict(size="720x1280", density="300")))
+        self.assertIsNone(portable.scale_for(dict(size="720x1280", density="420")))
         self.assertIsNone(portable.scale_for(dict(size="1280x720", density="240")))
-        self.assertIsNone(portable.scale_for(dict(size="1080x2400", density="360")))
+        self.assertIsNone(portable.scale_for(dict(size="1080x2600", density="360")))
 
     def test_coordinates(self):
         for w, h, d in [(720, 1280, 240), (1080, 1920, 360), (1440, 2560, 480)]:
             state = dict(size=f"{w}x{h}", density=str(d))
-            with patch.object(device, "SCALE", portable.scale_for(state)):
+            with (
+                patch.object(device, "SCALE", portable.scale_for(state)),
+                patch.object(device, "PHYSICAL", (w, h)),
+            ):
                 self.assertEqual(device._point(360, 640), (w // 2, h // 2))
                 with self.assertRaises(RuntimeError):
                     device._point(720, 640)
+
+    def test_long_screens(self):
+        import io
+
+        old = (device.SCALE, device.HEIGHT, device.PHYSICAL, device.DPI)
+        self.addCleanup(device.configure_viewport, old)
+        for w, h, dpi in [
+            (720, 1600, 320),
+            (1080, 2340, 440),
+            (1080, 2400, 480),
+            (1440, 3200, 560),
+            (1080, 2520, 420),
+        ]:
+            device.configure_viewport(
+                portable.viewport(dict(size=f"{w}x{h}", density=str(dpi)))
+            )
+            self.assertEqual(device._point(360, device.HEIGHT / 2), (w // 2, h // 2))
+            self.assertEqual(
+                device._point(360, device.from_bottom(50)),
+                (w // 2, h - round(50 * w / 720)),
+            )
+            with self.assertRaises(RuntimeError):
+                device._point(1, device.HEIGHT)
+            buffer = io.BytesIO()
+            Image.new("RGB", (w, h), "white").save(buffer, "PNG")
+            with (
+                patch.object(device, "ACTIVE", True),
+                patch.object(device, "SHOT_DIR", self.root),
+                patch.object(device, "sh", return_value=buffer.getvalue()),
+            ):
+                with Image.open(device.shot()) as shot:
+                    self.assertEqual(shot.size, (720, round(h * 720 / w)))
+
+    def test_native_does_not_write_display(self):
+        state = dict(
+            size="1080x2400",
+            density="480",
+            original=dict(
+                size="reset", density="reset", night="no", ime="example/.Keyboard"
+            ),
+        )
+        with (
+            patch.object(portable, "snapshot", return_value=state),
+            patch.object(portable, "identity", return_value="a"),
+            patch.object(portable, "screenshot_size", return_value=state["size"]),
+            patch.object(portable, "update") as update,
+        ):
+            self.assertEqual(portable.prepare("one"), (1.5, 1600, (1080, 2400), 480))
+            portable.restore("one")
+            update.assert_not_called()
+
+    def test_partial_row_scrolls_before_click(self):
+        from tasks import center
+
+        with (
+            patch.object(device, "HEIGHT", 1600),
+            patch.object(center, "scroll_top"),
+            patch.object(device, "wait_stable", side_effect=["first", "second"]),
+            patch.object(device, "swipe") as swipe,
+            patch.object(center.time, "sleep"),
+            patch.object(
+                vision, "find", side_effect=[(True, (52, 1510)), (True, (52, 706))]
+            ),
+        ):
+            self.assertEqual(center.scan("每日答题.png"), ("second", (52, 706)))
+            swipe.assert_called_once()
+
+    def test_native_score_control(self):
+        xml = '<hierarchy><node package="cn.xuexi.android" enabled="true" clickable="true" resource-id="cn.xuexi.android:id/ll_comm_head_score" bounds="[618,90][798,234]"/></hierarchy>'
+        with (
+            patch.object(device, "SCALE", 1.5),
+            patch.object(device, "PHYSICAL", (1080, 2400)),
+        ):
+            self.assertEqual(
+                device.control_center(xml, set(), resource="ll_comm_head_score"),
+                (472, 108),
+            )
+            with self.assertRaises(RuntimeError):
+                device.control_center(xml, set(), resource="other")
 
     def test_dynamic_controls(self):
         node = '<node package="cn.xuexi.android" enabled="true" text="发布" bounds="[600,400][690,450]"/>'
@@ -166,15 +249,19 @@ class AndroidTest(unittest.TestCase):
             patch.object(device, "serial", return_value="one"),
             patch.object(portable, "identity", return_value="a"),
             patch.object(device, "activity", return_value="other"),
-            patch.object(device, "sh", return_value=b"Physical size: 720x1280") as send,
+            patch.object(
+                device,
+                "sh",
+                side_effect=[b"Physical size: 720x1280", b"Physical density: 240"],
+            ) as send,
         ):
             with self.assertRaises(RuntimeError):
                 device.tap(1, 1)
-            send.assert_called_once_with("shell", "wm", "size")
+            self.assertEqual(send.call_count, 2)
 
     def test_settings(self):
         old = dict(size="reset", density="reset", night="yes", ime="test/.Ime")
-        state = dict(size="1080x2400", density="440", original=old.copy())
+        state = dict(size="1080x2600", density="440", original=old.copy())
 
         def change(serial, name, value):
             state["original"][name] = value

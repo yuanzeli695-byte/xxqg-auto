@@ -44,12 +44,11 @@ def ensure_center():
         time.sleep(2)
         shot = device.shot("probe")
     hit, _ = vision.find(shot, "积分规则.png", 0.85)
-    if hit and "CommonWebViewActivity" in device.activity():
+    if hit and any(name in device.activity() for name in ("CommonWebViewActivity", "Window2Activity")):
         return
-    device.home()
-    device.tap(672, 127)          # 我的
-    time.sleep(3)
-    device.tap(157, 645)          # 学习积分
+    if "HomeActivity" not in device.activity():
+        device.home()
+    device.open_score()
     for _ in range(15):
         time.sleep(1)
         shot = device.shot("probe")

@@ -204,7 +204,7 @@ def find_tiles(screen, min_votes=25):
     im = np.asarray(Image.open(screen).convert("RGB")).astype(int)
     H, W, _ = im.shape
     votes = {}
-    for y in range(500, min(1000, H)):
+    for y in range(500, H - 280):
         row = im[y]
         white = (row[:, 0] >= 252) & (row[:, 1] >= 252) & (row[:, 2] >= 252)
         start = None
@@ -222,7 +222,7 @@ def find_tiles(screen, min_votes=25):
     return centers, y_tile
 
 
-def find_options(screen, x=360, y0=380, y1=1150):
+def find_options(screen, x=360, y0=380, y1=None):
     """挑战答题/四人赛的选项按钮：没有 A/B 字母，只有白色圆角按钮。
 
     做法：在屏幕中轴线上找浅灰边框（约 rgb(239,239,244)），相邻两条配成按钮。
@@ -231,6 +231,8 @@ def find_options(screen, x=360, y0=380, y1=1150):
     """
     im = np.asarray(Image.open(screen).convert("RGB")).astype(int)
     h = im.shape[0]
+    if y1 is None:
+        y1 = h - 130
     col = im[:, int(x)]
 
     borders = []

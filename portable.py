@@ -70,9 +70,24 @@ def snapshot(serial):
 
 def scale_for(state):
     w, h = map(int, state["size"].split("x"))
-    if w >= 720 and w * 16 == h * 9 and int(state["density"]) * 3 == w:
+    dpi = int(state["density"])
+    # 手机竖屏宽度 320–480 dp，比例 16:9 到 21:9。等比缩放，保留整张长屏。
+    if (
+        w >= 720
+        and 16 * w <= 9 * h <= 21 * w
+        and dpi > 0
+        and 320 * dpi <= w * 160 <= 480 * dpi
+    ):
         return w / 720
     return None
+
+
+def viewport(state):
+    scale = scale_for(state)
+    if not scale:
+        raise RuntimeError("不支持当前屏幕比例或显示密度")
+    width, height = map(int, state["size"].split("x"))
+    return scale, round(height / scale), (width, height), int(state["density"])
 
 
 def screenshot_size(serial):
@@ -113,6 +128,9 @@ def inspect(online):
         else "首次运行时绑定",
         "屏幕": state["size"] + " / " + state["density"] + " dpi",
         "显示适配": "可直接映射" if scale_for(state) else "需要临时调整",
+        "识别画面": f"720×{viewport(state)[1]}（等比）"
+        if scale_for(state)
+        else "需调整",
         "方向与截图": "一致"
         if screenshot_size(serial) == state["size"]
         else "不一致，请切换竖屏",
@@ -225,4 +243,4 @@ def verify(serial):
         or screenshot_size(serial) != state["size"]
     ):
         raise RuntimeError("屏幕尺寸、方向、密度或主题校验失败")
-    return scale
+    return viewport(state)
