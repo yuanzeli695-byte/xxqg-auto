@@ -1,6 +1,7 @@
 """每日答题离线回归；固定图片不随实机 quiz*.png 覆盖，不连接设备或模型。"""
 import importlib.util
 import io
+import tempfile
 from pathlib import Path
 import sys
 import types
@@ -14,12 +15,29 @@ from scipy import ndimage, signal
 ROOT = Path(__file__).resolve().parents[1]
 if not (ROOT / "tasks" / "daily_quiz.py").exists():
     ROOT = Path.cwd()
-SHOTS = ROOT / "shots" if (ROOT / "shots").is_dir() else Path("/shots")
+_fixtures = tempfile.TemporaryDirectory()
+SHOTS = Path(_fixtures.name)
 TODAY = SHOTS / "regression_daily_text_empty.png"
 DIALOG = SHOTS / "regression_daily_exit.png"
 CHOICE = SHOTS / "regression_daily_choice.png"
 SCORE = SHOTS / "regression_daily_score.png"
 CELLS = [(208, 440), (265, 440), (323, 440)]
+
+
+def make_fixture(path, template, position):
+    image = Image.new("RGB", (720, 1280), "white")
+    with Image.open(ROOT / "templates" / template) as crop:
+        image.paste(crop, position)
+    if path == TODAY:
+        for x, y in CELLS:
+            ImageDraw.Draw(image).rectangle((x-21, y-21, x+20, y+20), (242,243,245))
+    image.save(path)
+
+
+make_fixture(TODAY, "填空题标题.png", (80, 250))
+make_fixture(CHOICE, "A.png", (80, 500))
+make_fixture(SCORE, "积分规则.png", (300, 90))
+make_fixture(DIALOG, "退出答题弹窗.png", (92, 553))
 
 
 def load_module(name, path):
@@ -147,7 +165,7 @@ class DailyQuizTextTests(unittest.TestCase):
             call.tap(208, 440), call.text("柳", switch_ime=False),
             call.tap(265, 440), call.text("宗", switch_ime=False),
             call.tap(323, 440), call.text("元", switch_ime=False),
-            call.set_ime("baidu"),
+            call.set_ime("restore"),
         ])
         self.ask.assert_called_once_with(
             TODAY, subject.TEXT_PROMPT, subject.vision.MODEL_SMART, tries=2, timeout=40,
@@ -178,7 +196,7 @@ class DailyQuizTextTests(unittest.TestCase):
             self.quiz._answer_text(TODAY)
         self.assertEqual(self.device.mock_calls, [
             call.set_ime("adb"), call.tap(208, 440),
-            call.text("柳", switch_ime=False), call.set_ime("baidu"),
+            call.text("柳", switch_ime=False), call.set_ime("restore"),
         ])
 
     def test_restore_failure_does_not_send_navigation_keys(self):

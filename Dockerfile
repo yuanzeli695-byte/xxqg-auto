@@ -27,7 +27,11 @@ RUN python3 -m venv /opt/venv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY config.example.py config.py
+COPY device.py portable.py runner.py vision.py score.py server.py maa.py ./
+COPY tasks/*.py tasks/
+COPY static/index.html static/
+COPY templates/*.png templates/
 
 EXPOSE 8080
 

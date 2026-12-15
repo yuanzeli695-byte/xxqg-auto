@@ -99,7 +99,10 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
 def ncc(screen, template):
     """归一化互相关，与 MaaFramework 同一套算法。"""
     I = np.asarray(Image.open(screen).convert("L"), dtype=np.float64)
-    T = np.asarray(Image.open(template).convert("L"), dtype=np.float64)
+    source = template if isinstance(template, Image.Image) else Image.open(template)
+    T = np.asarray(source.convert("L"), dtype=np.float64)
+    if any(a < b for a, b in zip(I.shape, T.shape)):
+        return -1.0, (0, 0)
     th, tw = T.shape
     n = th * tw
     ones = np.ones((th, tw))
@@ -121,7 +124,24 @@ def find(screen, name, threshold=0.85):
         tpl = base / name
         if tpl.exists():
             score, loc = ncc(screen, tpl)
-            return score >= threshold, loc
+            if score >= 0.995 or not getattr(config, "MULTISCALE", False):
+                return score >= threshold, loc
+            # 缩放后仍以原模板中心为基准，兼容调用方的中心偏移量。
+            base_score, base_loc = score, loc
+            with Image.open(tpl) as source:
+                w, h = source.size
+                for ratio in (0.95, 1.05, 0.90, 1.10):
+                    size = round(w * ratio), round(h * ratio)
+                    candidate = source.resize(size, Image.Resampling.LANCZOS)
+                    value, (x, y) = ncc(screen, candidate)
+                    if value > score:
+                        score = value
+                        loc = (x + round((size[0]-w)/2), y + round((size[1]-h)/2))
+                    if score >= 0.9999:
+                        break
+            if score >= max(threshold, 0.90):
+                return True, loc
+            return base_score >= threshold, base_loc
     # 模板缺失时以前静默返回未命中，调用方会白扫满 8 屏才放弃（实测浪费 2.5 分钟）
     if name not in _MISSING_WARNED:
         _MISSING_WARNED.add(name)

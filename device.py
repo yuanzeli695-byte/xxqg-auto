@@ -32,8 +32,15 @@ def _serials() -> list[str]:
 
 def _serial() -> str:
     found = _serials()
+    if not found and ADDR_FILE.exists():
+        import re
+        addr = ADDR_FILE.read_text().strip()
+        if re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[1-9][0-9]{0,4}", addr):
+            subprocess.run(["adb", "connect", addr], capture_output=True, timeout=12)
+            found = _serials()
     if found:
-        return found[0]
+        import portable
+        return portable.select(found)
     raise RuntimeError("没有可用的 adb 设备，请先 adb connect")
 
 
@@ -185,15 +192,19 @@ def reset():
     SERIAL = None
 
 
+SCALE = 1.0
+ACTIVE = False
+
+
 def serial() -> str:
     global SERIAL
     if SERIAL is None:
-        try:
-            SERIAL = _serial()
-        except RuntimeError:
-            if not reconnect():
-                raise
-            SERIAL = _serial()
+        SERIAL = _serial()
+        if ACTIVE:
+            import portable
+            if portable.identity(SERIAL) != (config.DATA_DIR / "device.id").read_text():
+                SERIAL = None
+                raise RuntimeError("设备身份变化，停止操作")
     return SERIAL
 
 
@@ -204,18 +215,22 @@ def sh(*args, timeout=30, retry=2) -> bytes:
     不够用（实测 swipe/wm size 会连续超时），这里留两次。
     """
     try:
+        if ACTIVE and args[0] == "shell" and args[1] in ("input", "am", "monkey", "wm", "uiautomator"):
+            import portable
+            if portable.identity(serial()) != (config.DATA_DIR / "device.id").read_text():
+                raise RuntimeError("设备已变更")
         result = subprocess.run(
             ["adb", "-s", serial(), *map(str, args)],
             capture_output=True, timeout=timeout,
         )
-        if result.returncode != 0 and not result.stdout:
+        if result.returncode != 0:
             raise RuntimeError(result.stderr.decode("utf-8", "ignore").strip()[:120])
         return result.stdout
     except (subprocess.TimeoutExpired, RuntimeError):
         if retry <= 0:
             raise
         reset()
-        if not reconnect():
+        if args[:2] in (("shell", "input"), ("shell", "am")):
             raise
         time.sleep(1)
         return sh(*args, timeout=timeout, retry=retry - 1)
@@ -232,7 +247,12 @@ def shot(name="shot") -> Path:
         path.write_bytes(sh("exec-out", "screencap", "-p"))
         try:
             with Image.open(path) as im:
-                im.verify()
+                im.load()
+                if ACTIVE:
+                    if im.size != (round(720*SCALE), round(1280*SCALE)):
+                        raise RuntimeError("截图尺寸变化")
+                    if SCALE != 1:
+                        im.resize((720, 1280), Image.Resampling.LANCZOS).save(path)
             return path
         except Exception as exc:
             last = exc
@@ -240,12 +260,65 @@ def shot(name="shot") -> Path:
     raise RuntimeError(f"截图失败：{last}")
 
 
+def _point(x, y):
+    if not 0 <= x < 720 or not 0 <= y < 1280:
+        raise RuntimeError("坐标越界")
+    return round(x * SCALE), round(y * SCALE)
+
+
+def _guard():
+    import portable
+    if not ACTIVE or portable.identity(serial()) != (config.DATA_DIR / "device.id").read_text():
+        raise RuntimeError("尚未通过设备检查")
+    size, _ = portable.parse_wm(sh("shell", "wm", "size").decode(), "size")
+    if size != f"{round(720*SCALE)}x{round(1280*SCALE)}":
+        raise RuntimeError("屏幕尺寸已改变，停止点击")
+    if PKG + "/" not in activity():
+        raise RuntimeError("目标应用不在前台，停止点击")
+
+
+def control_center(xml, labels, row=None, expected_text=None):
+    """只接受目标应用内唯一可见且启用的控件。"""
+    import re
+    from xml.etree import ElementTree
+    end = xml.rfind("</hierarchy>")
+    if end < 0 or "<hierarchy" not in xml:
+        raise RuntimeError("无法读取页面控件")
+    root = ElementTree.fromstring(xml[xml.index("<hierarchy"):end+12])
+    matches = set()
+    has_text = expected_text is None
+    for node in root.iter("node"):
+        if node.get("package") != PKG or node.get("enabled") != "true":
+            continue
+        if node.get("text") == expected_text and "EditText" in node.get("class", ""):
+            has_text = True
+        if not any(node.get(k, "").replace(" ", "") in labels for k in ("text", "content-desc")):
+            continue
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if not bounds:
+            continue
+        left,t,r,b = (int(v) / SCALE for v in bounds.groups())
+        if 0 <= left < r <= 720 and 0 <= t < b <= 1280 and (row is None or t <= row <= b):
+            matches.add(((left+r)/2, (t+b)/2))
+    if len(matches) != 1 or not has_text:
+        raise RuntimeError("控件或内容无法唯一确认，停止点击")
+    return matches.pop()
+
+
+def tap_control(labels, row=None, expected_text=None):
+    _guard()
+    xml = sh("exec-out", "uiautomator", "dump", "/dev/tty", timeout=15, retry=0)
+    tap(*control_center(xml.decode(errors="replace"), labels, row, expected_text))
+
+
 def tap(x, y):
-    sh("shell", "input", "tap", int(x), int(y))
+    _guard()
+    sh("shell", "input", "tap", *_point(x, y))
 
 
 def swipe(x1, y1, x2, y2, ms=400):
-    sh("shell", "input", "swipe", int(x1), int(y1), int(x2), int(y2), int(ms))
+    _guard()
+    sh("shell", "input", "swipe", *_point(x1, y1), *_point(x2, y2), int(ms))
 
 
 def key(code):
@@ -302,10 +375,9 @@ def wake():
             break
         sh("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         time.sleep(1.2)
-    try:
-        sh("shell", "wm", "dismiss-keyguard")
-    except Exception:
-        pass
+    import portable
+    if portable.locked(serial()):
+        raise RuntimeError("请先手动解锁手机")
     time.sleep(0.5)
 
 
@@ -353,74 +425,40 @@ def text(content: str, switch_ime: bool = True):
     ime_list = sh("shell", "ime", "list", "-s").decode("utf-8", "ignore")
     if config.IME_ADB not in ime_list:
         raise RuntimeError("ADBKeyboard 未启用，无法输入中文")
+    _guard()
     sh("shell", "am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", content)
 
 
 def set_ime(which: str = "adb"):
-    sh("shell", "ime", "set", config.IME_ADB if which == "adb" else config.IME_BAIDU)
+    import json
+    import portable
+    _guard()
+    saved = json.loads((config.DATA_DIR / "restore.json").read_text())
+    target = config.IME_ADB if which == "adb" else saved["changes"]["ime"]
+    portable.update(serial(), "ime", target)
+    if portable.snapshot(serial())["original"]["ime"] != target:
+        raise RuntimeError("输入法切换失败")
 
 
-def preflight(verbose=True) -> bool:
-    """每次运行前必须通过的检查。任何一项失败都会让后续识别失效。"""
-    ok_all = True
-
-    def report(name, ok, detail=""):
-        nonlocal ok_all
-        ok_all = ok_all and ok
-        if verbose:
-            print(f"  {'OK ' if ok else 'FAIL'} {name} {detail}")
-
-    # 设备没连上时 wake() 会直接抛 RuntimeError，不兜住的话整个 runner 崩掉，
-    # 外面那三次重试一次都轮不到
-    try:
-        wake()
-    except Exception as exc:
-        report("唤醒", False, str(exc)[:80])
-        return False
-
-    try:
-        home()
-        report("首页", True)
-    except Exception as exc:
-        report("首页", False, str(exc))
-        return False
-
-    size = sh("shell", "wm", "size").decode().strip()
-    if "Override size: 720x1280" not in size:
-        sh("shell", "wm", "size", "720x1280")
-        sh("shell", "wm", "density", "240")
-        time.sleep(2)
-        report("分辨率", True, "已重设为 720x1280")
-    else:
-        report("分辨率", True, "720x1280")
-
-    night = sh("shell", "cmd", "uimode", "night").decode().strip()
-    if "no" not in night:
-        sh("shell", "cmd", "uimode", "night", "no")
-        time.sleep(2)
-        report("浅色模式", True, "已切换")
-    else:
-        report("浅色模式", True)
-
-    sh("shell", "settings", "put", "system", "screen_off_timeout", "3600000")
-    report("屏幕超时", True, "1 小时")
-
-    return ok_all
-
-
-def ensure_resolution() -> bool:
-    """确保 720x1280/240dpi 覆盖生效。
-
-    手机重启会清掉 wm size 覆盖，之后所有按 720×1280 写死的坐标全部错位
-    （实际导致过：打开合集页而非文章页、评论静默失败）。
-    """
-    size = sh("shell", "wm", "size").decode("utf-8", "ignore")
-    if "Override size: 720x1280" in size:
-        return False
-    sh("shell", "wm", "size", "720x1280")
-    sh("shell", "wm", "density", "240")
-    time.sleep(2)
+def preflight(verbose=True):
+    import portable
+    global SCALE, ACTIVE
+    reset()
+    current = serial()
+    if not portable.query(current, "shell", "pm", "path", PKG).startswith(b"package:"):
+        raise RuntimeError("未找到目标应用")
+    SCALE = portable.prepare(current)
+    ACTIVE = True
+    home()
+    ensure_resolution()
     return True
+
+
+def ensure_resolution():
+    import portable
+    if not ACTIVE or portable.verify(serial()) != SCALE:
+        raise RuntimeError("屏幕配置已变化")
+    return False
 
 
 def battery_level():

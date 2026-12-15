@@ -10,10 +10,8 @@ from PIL import Image
 
 import device
 import score
-import vision
 from tasks import Task, center
 
-BUTTON_X = 663
 # 左侧分类栏的「待订阅」：只筛未订阅的号，否则整页都是「已订阅」，
 # 唯一一个红按钮还常常被底部导航挡住（实测点两次一分没拿到）
 PENDING_TAB = (62, 370)
@@ -64,7 +62,7 @@ class Subscribe(Task):
             for y in _red_button_rows(shot):
                 if tapped >= 2:
                     break
-                device.tap(BUTTON_X, y)
+                device.tap_control({"订阅", "+订阅"}, row=y)
                 tapped += 1
                 time.sleep(2)
             if tapped >= 2:

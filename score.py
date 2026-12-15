@@ -56,7 +56,7 @@ def ensure_center():
         hit, _ = vision.find(shot, "积分规则.png", 0.85)
         if hit:
             return
-    time.sleep(2)
+    raise RuntimeError("无法确认积分中心页面，停止操作")
 
 
 # 兼容旧调用名

@@ -7,12 +7,7 @@ services:
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
-      XXQG_HOUR: "0"
-      XXQG_MINUTE: "10"
     volumes:
+      - ./config.py:/app/config.py:ro
       - ./data:/app/data                    # state.json / app.db / run.log / addr
       - ./shots:/shots                      # 截图
-      - ../MaaXuexi:/app/MaaXuexi           # 二进制挂载，升级不用重建镜像
-      - ./templates:/app/templates
-      # 复用宿主机 adb 密钥：否则容器里的新密钥要重新在手机上授权
-      - ${HOME}/.android:/root/.android

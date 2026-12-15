@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/github/license/yuanzeli695-byte/xxqg-auto?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Android](https://img.shields.io/badge/Android-7.0+-3DDC84?style=flat-square&logo=android&logoColor=white)
+![Android](https://img.shields.io/badge/Android-Experimental-3DDC84?style=flat-square&logo=android&logoColor=white)
 
 通过 ADB 驱动手机，自动完成学习强国的日常积分任务。带一个本地 Web 控制台：实时查看各项进度、日志与手机画面，也可以逐项或一键触发。
 
@@ -23,26 +23,25 @@
 
 ## 功能
 
-- **九项任务自动化**：登录、选读文章、视听学习、每日答题、趣味答题、订阅、发表观点、本地频道、强国运动（需真实步数，不代跑）。
+- **积分项目**：登录、选读文章、视听学习、每日答题、趣味答题、订阅、发表观点、本地频道、强国运动（需真实步数，不代跑）。
 - **视觉识别**：用模板匹配（NCC）定位按钮与选项，用视觉大模型（Qwen3-VL）理解题目、判断题型。
 - **答题兜底**：每日答题支持单选、多选、文本填空三种形态；提交后按题号区域是否变化校验是否真正完成。
 - **积分核对**：每项跑完后重新读积分页，只按该项自身增量记录，避免积分延迟串项。
 - **防误操作**：识别「退出答题」弹窗并自动点「继续」；本地频道自动关闭地区切换提示；已订阅平台不重复点击。
-- **调度与重试**：容器内每天 00:10 自动跑，00/08/12/18 四个档位在当日未得分时补跑。
+- **手动优先**。定时任务、临时修改显示、评论与订阅默认关闭。运行会将应用截图发送至所配置的模型服务，可能计费。只读检查不调用模型，不向手机写入设置。
+- **安全边界**。控制台只用于可信本机，未实现账号认证。不要对外转发。旧版构建曾可能将本地配置和调试密钥打进镜像，请从干净源码重新构建。不要分发已有私人镜像。
 
 ## 支持的设备与环境
 
-| 项目 | 说明 |
-|---|---|
-| 手机系统 | Android 7.0 及以上，需开启「开发者选项 → USB 调试 / 无线调试」 |
-| 分辨率 | 程序会把屏幕覆盖为 **720×1280**（`wm size`），模板坐标与点击位置都基于这个尺寸 |
-| 实测机型 | HONOR 70（FNE-AN00，Android 14 / SDK 34），720×1280 覆盖下稳定运行 |
-| 其他机型 | 理论上任何允许 `wm size` 覆盖的 Android 设备都能用；个别系统限制覆盖或强制刷新率/挖孔布局不同，可能需要重截 `templates/` 里的模板 |
-| 输入法 | 需安装 [ADBKeyboard](https://github.com/senzhk/ADBKeyBoard)，用于「发表观点」输入中文 |
-| 宿主机 | Windows / macOS（Docker Desktop）、Linux 均可 |
-| 视觉模型 | [SiliconFlow](https://siliconflow.cn) 的 Qwen3-VL 系列，可换成任何兼容 OpenAI Chat Completions 的视觉接口 |
+这是跨机型适配实验版。旧版有 HONOR 70（Android 14）的历史记录。新版经过离线测试，尚未在真机完成全流程验证。请参考[真机验收表](docs/android-checklist.md)。
 
-> Windows / macOS 的 Docker Desktop 不能用 `network_mode: host`，请使用 `docker-compose.windows.yml`。
+| 项目 | 条件 |
+|---|---|
+| Android | 已授权 ADB、可读取设备标识、可截图，目标应用已登录，手机解锁并保持竖屏与亮屏 |
+| 显示 | 720×1280 / 240 dpi、1080×1920 / 360 dpi、1440×2560 / 480 dpi 等等比例尺寸可直接映射。其他比例通常需允许临时调整为 720×1280 / 240 dpi。仅支持浅色界面 |
+| 识别 | 模板尝试原尺寸及上下 5%、10%。小范围图标变化与整个页面重排是两种问题。应用改版、导航栏、特殊字体仍可能导致偏移 |
+| 输入法 | 文本填空与评论需要安装并启用 [ADBKeyboard](https://github.com/senzhk/ADBKeyBoard)，结束后恢复原输入法 |
+| 宿主机 | 优先 Docker。原生执行器使用 Linux 文件锁，原生 Windows 不支持。macOS 未实测 |
 
 ## 项目结构
 
@@ -77,21 +76,13 @@ cp config.example.py config.py
 adb shell ime enable com.android.adbkeyboard/.AdbIME
 ```
 
-3. 首次建议用 USB 连一次，容器会复用宿主机的 adb 密钥：
-
-```bash
-adb connect <手机IP>:<端口>
-```
-
-无线调试的端口每次开关都会变。可以把地址写进 `data/addr`（一行，如 `192.168.1.100:41803`），容器启动时自动读取并连接。程序连不上时也会自动扫描 30000–50000 端口重试。
-
-> 最省事的做法：先用 USB 跑一次 `adb tcpip 5555`，之后固定用 `<手机IP>:5555`。
+3. 宿主机先通过 USB 或系统无线调试授权，确认设备在线。Windows/macOS 容器复用宿主 ADB 服务，Linux 使用 host 网络。若宿主服务无法从容器访问，检查 Docker 网络，避免将调试服务暴露到公网。
+4. 推荐只连一台设备。多台在线必须在本地配置填写 `DEVICE_SERIAL`。无线连接可把已授权设备当前的 IPv4 地址及端口写到 `data/addr`，仅运行任务且无设备在线时尝试该地址。地址变动后请重新连接。
 
 ### 2. 启动
 
 ```bash
 mkdir -p shots data
-echo "192.168.1.100:41803" > data/addr    # 换成当前手机地址
 docker compose up -d --build
 ```
 
@@ -103,7 +94,18 @@ docker compose -f docker-compose.windows.yml up -d --build
 
 打开 <http://127.0.0.1:8080>。
 
-### 3. 不用 Docker
+先点「检查设备」。此步骤只在内存中验证截图尺寸，不上传图片，也不启动任务。多设备、未授权或无法读取标识时请先排查。首次通过显示检查的运行会在本地保存设备标识的哈希。
+
+| 本地配置项 | 说明 |
+|---|---|
+| `ALLOW_DISPLAY_CHANGE` | 默认关闭。开启后允许临时改变尺寸、密度和浅色设置。运行期间不要操作手机。系统自定义夜间模式无法可靠恢复时会拒绝执行 |
+| `ALLOW_SOCIAL` | 默认关闭。开启后「全部运行」可能实际发布评论和订阅账号。控件无法确认时会停止该操作 |
+| `AUTO_RUN` | 默认关闭。建议完成真机验收后再开启 |
+| `MULTISCALE` | 默认开启。匹配耗时会增加，可在布局固定的设备上关闭 |
+
+设置更改后重新创建容器。运行中断后若设置未还原，重新连接原手机，点击「恢复设置」。恢复记录保存在 `data/restore.json`，请勿丢弃。换机前先恢复旧机设置，然后停掉控制台，另存旧机的 data 和 shots 目录，为新手机使用独立的空目录并更新设备选择。
+
+### 3. 不用 Docker（Linux）
 
 ```bash
 pip install -r requirements.txt
@@ -145,9 +147,12 @@ python3 runner.py --force --tasks "选读文章"
 
 ## 接口
 
+本机 POST 请求需附带请求头 `X-Console: 1`。这个请求头用于阻止跨站误操作，不能替代身份认证。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/state` | 当前状态、各项分数、最近得分 |
+| POST | `/api/check` | 只读检查。加 `?restore=true` 会先恢复原设备设置 |
 | POST | `/api/run` | `{"tasks":"all"}` 或 `{"tasks":["每日答题"]}` |
 | POST | `/api/stop` | 停止当前执行 |
 | GET | `/api/logs` | SSE 日志流 |
@@ -157,7 +162,7 @@ python3 runner.py --force --tasks "选读文章"
 
 ## 定时
 
-默认每天 `00:10` 自动跑全部任务，可用环境变量 `XXQG_HOUR` / `XXQG_MINUTE` 调整。容器内时区固定为 `Asia/Shanghai`。
+启用定时后，默认每天 `00:10` 执行已开启任务。当天尚未得分时在主档之后的 8、12、18 点同分钟补跑，可用环境变量 `XXQG_HOUR` / `XXQG_MINUTE` 调整。容器内时区固定为 `Asia/Shanghai`。
 
 建议不要在临近午夜时启动长任务（阅读约需 28 分钟），跨过 0 点后「今日」会重置，导致分数被记到新的一天。
 
@@ -165,7 +170,7 @@ python3 runner.py --force --tasks "选读文章"
 
 - 「强国运动」2 分需要真实步数，无法自动化。
 - 手机锁屏、息屏或低电会让任务失败。
-- 无线调试端口每次开关都会变，程序会尝试自动扫描，失败时需要手动 `adb connect`。
+- 无线调试端口每次开关都会变，请更新已授权设备的连接地址并重新连接。
 - 题目识别依赖视觉模型，偶尔会答错；每日答题「提交后题号未变化」偶有发生，重跑即可。
 - 部分机型（尤其是厂商定制 ROM）可能限制 `wm size` 覆盖，需要改模板与坐标。
 

@@ -1,12 +1,4 @@
-"""发表观点：打开一篇文章，用 ADBKeyboard 输入中文评论并发布。
-
-踩过的坑（都是静默失败，日志显示"已发送"但实际没发出去）：
-1. 分辨率覆盖丢失时会打开专题合集页，那里没有评论区 —— 由 device.ensure_resolution 兜底
-2. 输入框弹出后「发布」按钮位置随输入法变化：
-   ADBKeyboard（无键盘 UI）时在 (658,1242)，切回百度输入法后在 (652,667)
-   所以输完文字要切回百度输入法再点发布
-3. 发布后必须确认输入框已关闭，否则视为失败
-"""
+"""恢复原输入法后，核实输入内容和唯一发布控件。"""
 import random
 import time
 
@@ -22,7 +14,6 @@ COMMENTS = [
 
 INPUT_BAR = (300, 1223)       # 文章页底部固定工具条上的「欢迎发表观点」
 INPUT_FOCUS = (300, 1180)     # 切到 ADBKeyboard 后键盘收起、输入条上移，重新聚焦点这里
-PUBLISH_BTN = (648, 670)      # 切回百度输入法后键盘弹出，「发布」上移到这个位置
 
 
 class Comment(Task):
@@ -60,15 +51,12 @@ class Comment(Task):
             time.sleep(1.5)
             device.text(text, switch_ime=False)
             time.sleep(2)
-            # 必须切回百度输入法再点：ADBKeyboard 状态下「发布」落在 (648,1238)，
-            # 那个位置实测点不动（点了按钮还是红的、文字还在框里）。
-            # 切回来键盘弹出，按钮上移到 (648,670)，这一点就才真正生效。
-            device.set_ime("baidu")
+            device.set_ime("restore")
             time.sleep(3)
-            device.tap(*PUBLISH_BTN)
+            device.tap_control({"发布"}, expected_text=text)
             time.sleep(4)
         finally:
-            device.set_ime("baidu")
+            device.set_ime("restore")
 
         device.shot("cmt_check")
         device.home()

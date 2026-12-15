@@ -43,7 +43,6 @@ MODEL_CHAIN = [
 ]
 
 PKG = "cn.xuexi.android"
-IME_BAIDU = "com.baidu.input_hihonor/com.baidu.input_honor.ImeService"
 IME_ADB = "com.android.adbkeyboard/.AdbIME"
 
 # 各项每日上限（固定值，不依赖模型识别）
@@ -61,3 +60,10 @@ ITEMS = [
 # 调度：每天几点自动跑（本地时区）
 SCHEDULE_HOUR = int(os.environ.get("XXQG_HOUR", "0"))
 SCHEDULE_MINUTE = int(os.environ.get("XXQG_MINUTE", "10"))
+
+# 首次运行先在控制台检查设备。多台在线时必须指定 ADB 序列号。
+DEVICE_SERIAL = os.getenv("XXQG_SERIAL", "")
+ALLOW_DISPLAY_CHANGE = False  # 同意临时调整分辨率、密度与浅色模式
+ALLOW_SOCIAL = False          # 评论与订阅
+AUTO_RUN = False              # 手动验证通过后再开启定时
+MULTISCALE = True  # 原尺寸不够确定时尝试 ±5% 和 ±10%

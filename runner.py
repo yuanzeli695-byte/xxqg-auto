@@ -24,6 +24,7 @@ import traceback
 
 import config
 import device
+import portable
 import score
 
 TASKS = {}
@@ -41,6 +42,8 @@ def _register():
     # 放最后，就算它挂了也不会拖累后面本该稳拿的 25 分。
     for t in (Reading(), Video(), Subscribe(), LocalChannel(),
               Comment(), DailyQuiz(), FunQuiz()):
+        if isinstance(t, (Comment, Subscribe)) and not getattr(config, "ALLOW_SOCIAL", False):
+            continue
         TASKS[t.name] = t
 
 
@@ -109,18 +112,15 @@ def acquire_lock():
         return None
 
 
+class Cancelled(BaseException):
+    pass
+
+
 def on_signal(signum, frame):
     global _stop
-    _stop = True
-    emit({"t": "log", "msg": f"收到信号 {signum}，正在停止…"})
-    try:
-        import maa
-        maa.stop()
-    except Exception:
-        pass
-    # 任务内部不会检查停止标志，给 15 秒收尾后强制退出
-    import threading
-    threading.Thread(target=lambda: (time.sleep(15), os._exit(3)), daemon=True).start()
+    if not _stop:
+        _stop = True
+        raise Cancelled()
 
 
 def run_one(task, items, before_today, conn, run_id):
@@ -131,12 +131,7 @@ def run_one(task, items, before_today, conn, run_id):
 
     t0 = time.time()
     ok, note, delta = False, "", 0
-    # adb 偶发超时不该让整轮崩掉，记录下来继续跑
-    try:
-        if device.ensure_resolution():
-            emit({"t": "log", "msg": "    分辨率覆盖丢失，已重设为 720x1280"})
-    except Exception as exc:
-        emit({"t": "log", "msg": f"    分辨率检查失败：{str(exc)[:80]}"})
+    device.ensure_resolution()
 
     # 按单项分数算增量：积分有延迟，用今日总分会把上一任务的分数记到这一项
     before_item = score.read_items(force=True).get(task.name, (0, 0))[0]
@@ -167,7 +162,7 @@ def run_one(task, items, before_today, conn, run_id):
 
     emit({"t": "task", "task": task.name, "phase": "end",
           "ok": ok, "delta": delta, "note": note, "elapsed": elapsed})
-    return before_today
+    return before_today, ok and delta > 0
 
 
 def main():
@@ -198,27 +193,39 @@ def main():
     write_state(phase="preflight", pid=os.getpid(), started_at=started)
     emit({"t": "state", "phase": "preflight"})
 
-    # adb 端口可能刚漂移，扫描需要几十秒；单次失败就整天放弃太亏，重试三次。
-    # preflight 内部也可能直接抛（设备没连上），这里必须兜住，否则一次异常就崩
-    pre_ok = False
-    for attempt in range(1, 4):
-        try:
-            if device.preflight():
-                pre_ok = True
-                break
-        except Exception as exc:
-            emit({"t": "log", "msg": f"   预检异常：{str(exc)[:100]}"})
-        if attempt < 3 and not _stop:
-            emit({"t": "log", "msg": f"   预检未通过，60 秒后重试（{attempt}/3）"})
-            time.sleep(60)
-    if not pre_ok:
-        emit({"t": "error", "msg": "预检未通过"})
-        conn.execute("UPDATE runs SET ended_at=?,ok=0,note=? WHERE id=?",
-                     (now(), "预检失败", run_id))
-        conn.commit()
-        write_state(phase="error", msg="预检未通过")
-        return 1
+    totals = {}
+    try:
+        result, note = execute(args, conn, run_id, totals)
+    except Cancelled:
+        result, note = 3, "已取消"
+    except Exception as exc:
+        result, note = 1, str(exc)[:160] or "执行异常"
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if device.SERIAL and (config.DATA_DIR / "restore.json").exists():
+            try:
+                portable.restore(device.SERIAL)
+            except Exception:
+                result, note = 1, "设备设置未完全恢复，请重新连接原手机并使用恢复设置"
+    phase = {0: "done", 1: "error", 2: "partial", 3: "cancelled"}[result]
+    conn.execute("UPDATE runs SET ended_at=?,ok=?,note=? WHERE id=?",
+                 (now(), int(result == 0), note, run_id))
+    conn.commit()
+    score_end = conn.execute("SELECT score_after FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+    write_state(phase=phase, msg=note, score=score_end, total=totals.get("total"), ended_at=now())
+    emit({"t": "error" if result else "done", "msg": note, "score": score_end, "total": totals.get("total")})
+    return result
 
+
+def execute(args, conn, run_id, totals):
+    if not config.API_KEY or "REPLACE_WITH" in config.API_KEY:
+        return 1, "请先配置视觉模型密钥"
+    names = list(TASKS) if args.tasks == "all" else [n.strip() for n in args.tasks.split(",")]
+    if not names or any(n not in TASKS for n in names):
+        return 1, "任务不可用，请检查任务名和评论、订阅开关"
+    if not device.preflight():
+        return 1, "预检失败"
     before = score.read(force=True)
     emit({"t": "state", "phase": "running", "score": before.get("today"),
           "total": before.get("total")})
@@ -227,9 +234,11 @@ def main():
     items = score.read_items(force=True)
     emit({"t": "items", "items": {k: list(v) for k, v in items.items()}})
 
-    names = list(TASKS) if args.tasks == "all" else [n.strip() for n in args.tasks.split(",")]
-    today = before.get("today") or 0
+    if not items or before.get("today") is None:
+        return 1, "无法确认初始积分，停止操作"
+    today = before["today"]
     fails = 0
+    partial = False
 
     for name in names:
         if _stop:
@@ -237,27 +246,28 @@ def main():
             break
         task = TASKS.get(name)
         if not task:
+            partial = True
             emit({"t": "log", "msg": f"未知任务 {name}"})
             continue
         if not args.force and not task.available(items):
             emit({"t": "log", "msg": f">>> {name} 已满或今日已计分，跳过"})
             continue
         emit({"t": "log", "msg": f">>> {name}"})
-        today = run_one(task, items, today, conn, run_id)
-        fails = 0 if today > (before.get("today") or 0) else fails + 1
+        today, gained = run_one(task, items, today, conn, run_id)
+        partial |= not gained
+        fails = 0 if gained else fails + 1
         if fails >= 3:
             emit({"t": "log", "msg": "连续三项未得分，中止"})
             break
 
     final = score.read(force=True)
-    conn.execute("UPDATE runs SET ended_at=?,score_before=?,score_after=?,ok=1 WHERE id=?",
-                 (now(), before.get("today"), final.get("today"), run_id))
+    totals.update(final)
+    conn.execute("UPDATE runs SET score_before=?,score_after=? WHERE id=?",
+                 (before.get("today"), final.get("today"), run_id))
     conn.commit()
-
-    emit({"t": "done", "score": final.get("today"), "total": final.get("total")})
-    write_state(phase="done", score=final.get("today"), total=final.get("total"),
-                ended_at=now())
-    return 0
+    if final.get("today") is None or not items or partial:
+        return 2, "部分任务未完成或无法核实得分"
+    return 0, "执行完成"
 
 
 if __name__ == "__main__":

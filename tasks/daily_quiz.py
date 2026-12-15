@@ -256,7 +256,7 @@ class DailyQuiz(Task):
         finally:
             # ADBKeyboard 通常没有可见键盘；盲发 Back 会打开退出答题弹窗。
             # 提交按钮位于页顶，不需要用返回键收键盘。
-            device.set_ime("baidu")
+            device.set_ime("restore")
         print(f"    填空题 → {answer}")
         return True
 

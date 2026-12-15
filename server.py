@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -23,6 +25,34 @@ import config
 
 ROOT = Path(__file__).parent
 app = FastAPI(title="学习强国控制台")
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+
+@app.middleware("http")
+async def local_requests(request, call_next):
+    if request.method == "POST" and request.headers.get("x-console") != "1":
+        return JSONResponse({"detail": "请通过本机控制台操作"}, status_code=403)
+    return await call_next(request)
+
+
+@app.post("/api/check")
+def check(restore: bool = False):
+    import runner
+    import portable
+    import device
+    lock = runner.acquire_lock()
+    if lock is None:
+        raise HTTPException(409, "设备正在使用")
+    with lock:
+        try:
+            online = device._serials()
+            if restore:
+                portable.restore(portable.select(online))
+            return portable.inspect(online)
+        except Exception as exc:
+            raise HTTPException(409, str(exc)[:120]) from exc
+
 
 proc = None                      # 当前 runner 子进程
 proc_lock = threading.Lock()
@@ -83,7 +113,8 @@ class RunReq(BaseModel):
     force: bool = False
 
 
-def _reader(pipe):
+def _reader(child):
+    pipe = child.stdout
     """后台线程：把 runner 的 JSON 行转成日志缓冲和任务状态。"""
     global proc
     for raw in iter(pipe.readline, b""):
@@ -131,8 +162,10 @@ def _reader(pipe):
         elif t == "error":
             push(f"[错误] {evt.get('msg', '')}")
     pipe.close()
+    child.wait()
     with proc_lock:
-        proc = None
+        if proc is child:
+            proc = None
     push("—— 执行器已退出 ——")
 
 
@@ -148,8 +181,9 @@ def launch(tasks, force=False) -> dict:
         proc = subprocess.Popen(
             cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        threading.Thread(target=_reader, args=(proc.stdout,), daemon=True).start()
-    return {"ok": True, "pid": proc.pid}
+        pid = proc.pid
+        threading.Thread(target=_reader, args=(proc,), daemon=True).start()
+    return {"ok": True, "pid": pid}
 
 
 @app.post("/api/run")
@@ -164,7 +198,7 @@ def api_stop():
             return {"ok": False, "msg": "没有正在运行的任务"}
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()          # 任务卡在子进程里时 terminate 无效，兜底强杀
             push("执行器未响应，已强制结束")
@@ -187,7 +221,8 @@ def api_state():
     st["items"] = last_items
     st["score"] = last_score
     st["logs"] = seq_counter["n"]
-    st["next_run"] = f"{config.SCHEDULE_HOUR:02d}:{config.SCHEDULE_MINUTE:02d}"
+    st["social"] = getattr(config, "ALLOW_SOCIAL", False)
+    st["next_run"] = f"{config.SCHEDULE_HOUR:02d}:{config.SCHEDULE_MINUTE:02d}" if getattr(config, "AUTO_RUN", False) else "关闭"
     return st
 
 
@@ -225,7 +260,7 @@ def api_tasks():
     return [{"name": t.name, "cap": t.cap} for t in TASKS.values()]
 
 
-RETRY_HOURS = (0, 8, 12, 18)      # 00:10 主跑，其余零点档失败才补跑
+RETRY_HOURS = (config.SCHEDULE_HOUR,) + tuple(h for h in (8, 12, 18) if h > config.SCHEDULE_HOUR)      # 00:10 主跑，其余零点档失败才补跑
 SLOT_FILE = config.DATA_DIR / "slots.json"
 
 
@@ -292,19 +327,6 @@ def scheduler():
         time.sleep(30)
 
 
-def _warm_up():
-    """容器启动后 adb server 是空的，先连一次设备。
-
-    否则零点档要从冷启动开始扫端口，容易在预检阶段超时。
-    """
-    try:
-        import device
-        device.serial()
-        push("[预热] 设备已连接")
-    except Exception as exc:
-        push(f"[预热] 设备未连接：{str(exc)[:80]}")
-
-
 @app.on_event("startup")
 def _startup():
     try:
@@ -312,8 +334,8 @@ def _startup():
             config.LOG_FILE.replace(config.LOG_FILE.with_suffix(".old"))
     except Exception:
         pass
-    threading.Thread(target=_warm_up, daemon=True).start()
-    threading.Thread(target=scheduler, daemon=True).start()
+    if getattr(config, "AUTO_RUN", False):
+        threading.Thread(target=scheduler, daemon=True).start()
 
 
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
