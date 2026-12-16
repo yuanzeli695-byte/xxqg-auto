@@ -43,13 +43,25 @@ def identity(serial):
 
 def select(online):
     target = getattr(config, "DEVICE_SERIAL", "").strip()
-    if target:
-        if target not in online:
-            raise RuntimeError("指定设备未在线")
+    if target and target in online:
         return target
-    if len(online) != 1:
-        raise RuntimeError("请仅连接一台已授权设备，或在配置中指定 DEVICE_SERIAL")
-    return online[0]
+    if not target and len(online) == 1:
+        return online[0]
+    bound = config.DATA_DIR / "device.id"
+    if online and bound.is_file() and (not target or ":" in target):
+        saved = bound.read_text().strip()
+        matches = [addr for addr in online if identity(addr) == saved]
+        if len(matches) == 1:
+            return matches[0]
+        # 同一个 Wi-Fi 连接可同时以 IP:端口和 mDNS 服务名称出现。
+        direct = [addr for addr in matches if ":" in addr]
+        if len(direct) == 1 and all(
+            addr == direct[0] or "._adb-tls-connect._tcp" in addr for addr in matches
+        ):
+            return direct[0]
+    if target:
+        raise RuntimeError("指定设备未在线或无法唯一确认")
+    raise RuntimeError("请仅连接一台已授权设备，或在配置中指定 DEVICE_SERIAL")
 
 
 def parse_wm(text, key):

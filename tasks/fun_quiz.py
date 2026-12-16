@@ -63,6 +63,17 @@ def _mark():
     MARKER.write_text(str(datetime.date.today()))
 
 
+def _question_identity(path):
+    """只比较题目和选项的文字区，忽略上方倒计时和双方头像。"""
+    import hashlib
+    with Image.open(path) as im:
+        crop = im.convert("L").crop((66,round(im.height*.30),654,im.height-110))
+        ink = np.asarray(crop) < 155
+    if ink.sum() < 250:
+        return None
+    return hashlib.sha256(np.packbits(ink).tobytes()).digest()
+
+
 def _px(png, x, y):
     return np.asarray(Image.open(png).convert("RGB"))[int(y), int(x)]
 
@@ -137,7 +148,7 @@ class FunQuiz(Task):
     cap = 10
 
     def available(self, items: dict) -> bool:
-        if score.full(items, self.name):
+        if items.get(self.name, (0,0))[0] > 0 or score.full(items, self.name):
             return False
         if _todays_marker():
             return False          # 今天已经拿到过分，再跑也不计
@@ -220,6 +231,8 @@ class FunQuiz(Task):
         """
         answered, revived, restarts = 0, False, 0
         deadline = time.time() + PLAY_SECONDS
+        last_answered = None
+        attempts = {}
 
         while time.time() < deadline:
             live = kind in ("双人对战", "四人赛") and device.ACTIVE is True
@@ -228,7 +241,8 @@ class FunQuiz(Task):
 
             if live and not rows and vision.find(shot, "对战状态异常.png", .94)[0]:
                 raise RuntimeError("应用提示游戏状态异常，已停止对战")
-            tpl = None if rows else _is_result_page(shot)
+            revealed = live and vision.choice_revealed(shot)
+            tpl = None if rows and not revealed else _is_result_page(shot)
             if tpl:
                 if answered == 0 and restarts < MAX_RESTARTS:
                     self._tap_continue(shot, tpl)
@@ -239,6 +253,9 @@ class FunQuiz(Task):
                 print("    本局结算")
                 return answered
 
+            if revealed:
+                time.sleep(.25)
+                continue
             ys = list(enumerate(rows)) if rows else self._options(shot)
             if not ys:
                 # 没有选项、也不是结算页：匹配中或「挑战结束」弹窗
@@ -251,9 +268,16 @@ class FunQuiz(Task):
                 time.sleep(2)
                 continue
 
-            if live and len(ys) < 2:
-                continue
-            raw = vision.ask(shot, SEQ_PROMPT, model=vision.MODEL_FAST, timeout=20, tries=1 if live else 3)
+            if live:
+                signature = _question_identity(shot)
+                if (len(ys) < 2 or not signature or signature == last_answered
+                        or attempts.get(signature, 0) >= 2):
+                    time.sleep(.25)
+                    continue
+                attempts[signature] = attempts.get(signature,0) + 1
+                raw = vision.ask(shot, SEQ_PROMPT, model=vision.MODEL_FAST, timeout=6, tries=1, live=True)
+            else:
+                raw = vision.ask(shot, SEQ_PROMPT, model=vision.MODEL_FAST, timeout=20)
             idx = _parse_choice(raw)        # 1 起的序号，None 表示解析不出
             if idx is None:
                 print(f"    [答题] 模型输出无法解析 raw={raw[:40]!r}")
@@ -281,14 +305,16 @@ class FunQuiz(Task):
             print(f"    [答题] 共{len(ys)}项 模型={raw[:20]!r} 点第{idx}个")
             if live:
                 check = device.shot("fun_verify")
-                if device._region_hash(shot) != device._region_hash(check):
+                if signature != _question_identity(check) or vision.choice_revealed(check):
                     print("    题面已变化，跳过过期答案")
                     continue
             device.tap(OPTION_X, hit_y[0])
+            if live:
+                last_answered = signature
             answered += 1
-            time.sleep(1.2)
+            time.sleep(.45 if live else 1.2)
 
-        device.tap(193, device.from_bottom(56))
+        print("    本轮时间已到，停止操作")
         return answered
 
     def _tap_continue(self, shot, tpl):

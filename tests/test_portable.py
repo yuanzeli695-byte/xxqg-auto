@@ -60,6 +60,24 @@ class AndroidTest(unittest.TestCase):
         self.assertNotIn("secret-device-id", str(result))
         self.assertFalse(list(self.root.iterdir()))
 
+    def test_transient_adb_timeout(self):
+        import subprocess
+
+        with (
+            patch.object(device.time, "sleep"),
+            patch.object(
+                device.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.TimeoutExpired("adb", 8),
+                    Mock(
+                        returncode=0, stdout="List of devices attached\nusb\tdevice\n"
+                    ),
+                ],
+            ),
+        ):
+            self.assertEqual(device._serials(), ["usb"])
+
     def test_unauthorized(self):
         result = Mock(
             returncode=0, stdout="List of devices attached\nexample\tunauthorized\n"
@@ -246,7 +264,9 @@ class AndroidTest(unittest.TestCase):
                 locate(invalid)
 
     def test_foreground(self):
-        (self.root / "device.id").write_text("a")
+        import hashlib
+
+        (self.root / "device.id").write_text(hashlib.sha256(b"one").hexdigest())
         with (
             patch.object(device, "ACTIVE", True),
             patch.object(device, "serial", return_value="one"),
@@ -255,12 +275,12 @@ class AndroidTest(unittest.TestCase):
             patch.object(
                 device,
                 "sh",
-                side_effect=[b"Physical size: 720x1280", b"Physical density: 240"],
+                return_value=b"one\nPhysical size: 720x1280\nPhysical density: 240\nmCurrentFocus=other",
             ) as send,
         ):
             with self.assertRaises(RuntimeError):
                 device.tap(1, 1)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 1)
 
     def test_settings(self):
         old = dict(size="reset", density="reset", night="yes", ime="test/.Ime")
@@ -396,3 +416,29 @@ class ExecutionTest(unittest.TestCase):
             status, _ = runner.execute(Mock(tasks="all", force=True), Mock(), 1, {})
             self.assertEqual(status, 2)
             self.assertEqual(run.call_count, 4)
+
+    @unittest.skipUnless(__import__("sys").platform == "linux", "Docker runner")
+    def test_missing_respects_earned_and_unknown(self):
+        import runner
+
+        tasks = {n: Mock() for n in ["已得分", "零分", "缺失"]}
+        initial = {"已得分": (1, 5), "零分": (0, 5)}
+        final = {"已得分": (1, 5), "零分": (1, 5)}
+        with (
+            patch.object(runner, "TASKS", tasks),
+            patch.object(config, "API_KEY", "offline"),
+            patch.object(device, "preflight", return_value=True),
+            patch.object(
+                runner.score, "read", side_effect=[{"today": 1}, {"today": 2}]
+            ),
+            patch.object(runner.score, "read_items", side_effect=[initial, final]),
+            patch.object(runner, "write_state"),
+            patch.object(runner, "run_one", return_value=(2, True)) as run,
+        ):
+            status, note = runner.execute(
+                Mock(tasks="missing", force=False), Mock(), 1, {}
+            )
+            self.assertEqual(status, 2)
+            self.assertIn("缺失", note)
+            self.assertEqual(run.call_count, 1)
+            self.assertIs(run.call_args.args[0], tasks["零分"])

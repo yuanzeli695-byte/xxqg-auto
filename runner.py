@@ -238,7 +238,10 @@ def main():
 def execute(args, conn, run_id, totals):
     if not config.API_KEY or "REPLACE_WITH" in config.API_KEY:
         return 1, "请先配置视觉模型密钥"
-    names = list(TASKS) if args.tasks == "all" else [n.strip() for n in args.tasks.split(",")]
+    missing = args.tasks == "missing"
+    if missing and args.force:
+        return 1, "补零分模式不能强制重跑"
+    names = list(TASKS) if args.tasks in ("all", "missing") else [n.strip() for n in args.tasks.split(",")]
     if not names or any(n not in TASKS for n in names):
         return 1, "任务不可用，请检查任务名和评论、订阅开关"
     if not device.preflight():
@@ -266,6 +269,15 @@ def execute(args, conn, run_id, totals):
             partial = True
             emit({"t": "log", "msg": f"未知任务 {name}"})
             continue
+        if missing:
+            pair = items.get(name)
+            if pair is None:
+                partial = True
+                emit({"t": "log", "msg": f">>> {name} 无法核实分数，跳过"})
+                continue
+            if pair[0] != 0:
+                emit({"t": "log", "msg": f">>> {name} 今日已有积分，跳过"})
+                continue
         if not args.force and not task.available(items):
             emit({"t": "log", "msg": f">>> {name} 已满或今日已计分，跳过"})
             continue
@@ -282,6 +294,11 @@ def execute(args, conn, run_id, totals):
     conn.execute("UPDATE runs SET score_before=?,score_after=? WHERE id=?",
                  (before.get("today"), final.get("today"), run_id))
     conn.commit()
+    if missing:
+        checked = score.read_items(force=True)
+        unverified = [name for name in names if not checked.get(name, (0,0))[0]]
+        if unverified:
+            return 2, "仍为零分或无法核实：" + "、".join(unverified)
     if final.get("today") is None or not items or partial:
         return 2, "部分任务未完成或无法核实得分"
     return 0, "执行完成"

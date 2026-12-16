@@ -66,6 +66,7 @@ class Subscribe(Task):
                 device.tap_control({"订阅", "+订阅"}, row=y)
                 tapped += 1
                 time.sleep(2)
+                device.shot(f"subscription_after_{tapped}")
                 break
             if tapped >= remaining:
                 break

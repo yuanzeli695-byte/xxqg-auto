@@ -60,6 +60,7 @@
   <span class="spacer"></span>
   <button onclick="checkDevice(false)">检查设备</button>
   <button id="restore" onclick="checkDevice(true)">恢复设置</button>
+  <button id="missing" onclick="run('missing')">只补零分</button>
   <button class="primary" id="runAll" onclick="run('all')">全部运行</button>
   <button id="stop" onclick="stop()">停止</button>
 </header>
@@ -109,6 +110,7 @@ async function refresh(){
     document.getElementById('next').textContent = s.next_run || '--:--';
     document.getElementById('pending').hidden = !s.pending_restore;
     document.getElementById('restore').disabled = !s.pending_restore;
+    document.getElementById('missing').disabled = running || s.pending_restore;
     document.getElementById('runAll').disabled = running || s.pending_restore;
     document.getElementById('stop').disabled = !running;
     renderItems(s.items || {},s.social,s.pending_restore);

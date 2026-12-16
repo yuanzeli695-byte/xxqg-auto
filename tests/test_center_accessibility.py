@@ -154,3 +154,48 @@ class SocialCheckTest(unittest.TestCase):
                 phone.tap_control.call_args_list,
                 [call({"待订阅"}), call({"订阅", "+订阅"}, row=220)],
             )
+
+
+class LiveQuestionTest(unittest.TestCase):
+    def test_filled_answers_and_clock(self):
+        import io
+        from PIL import Image, ImageDraw
+        import vision
+        from tasks.fun_quiz import _question_identity
+
+        im = Image.new("RGB", (720, 1600), "white")
+        draw = ImageDraw.Draw(im)
+        for top in (636, 750, 862, 976):
+            draw.rounded_rectangle((70, top, 650, top + 94), 12, fill=(242, 243, 244))
+            draw.rectangle((120, top + 26, 256, top + 60), fill="black")
+
+        def save():
+            data = io.BytesIO()
+            im.save(data, format="PNG")
+            return data
+
+        first = save()
+        self.assertEqual(vision.option_rows(first), [683, 797, 909, 1023])
+        draw.rectangle((200, 240, 420, 360), fill="green")
+        self.assertEqual(_question_identity(first), _question_identity(save()))
+        draw.rectangle((120, 672, 200, 690), fill="white")
+        self.assertNotEqual(_question_identity(first), _question_identity(save()))
+
+
+class RevealedTest(unittest.TestCase):
+    def test_selected_answer_is_not_a_new_question(self):
+        from PIL import Image, ImageDraw
+        import vision
+        import io
+
+        im = Image.new("RGB", (720, 1600), "white")
+        draw = ImageDraw.Draw(im)
+        for color, expected in [
+            ((242, 243, 244), False),
+            ((128, 197, 112), True),
+            ((228, 90, 88), True),
+        ]:
+            draw.rectangle((70, 857, 650, 951), fill=color)
+            stream = io.BytesIO()
+            im.save(stream, format="PNG")
+            self.assertEqual(vision.choice_revealed(stream), expected)

@@ -1,140 +1,126 @@
-﻿"""reconnect 的记账回归：只允许把真正在线的网络地址写进 data/addr。"""
-import importlib.util
-import socket
-import sys
+"""离线验证已配对的同一台 Android 设备重连。"""
+
+import hashlib
+import subprocess
 import tempfile
-import threading
-import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
-ROOT = Path(__file__).resolve().parents[1]
-if not (ROOT / "device.py").exists():
-    ROOT = Path.cwd()
+import config
+import device
+import portable
 
-
-def load_subject(addr_file: Path):
-    config = types.ModuleType("config")
-    config.SHOT_DIR = Path(tempfile.mkdtemp())
-    config.PKG = "cn.xuexi.android"
-    config.ADDR_FILE = addr_file
-    with patch.dict(sys.modules, {"config": config}):
-        spec = importlib.util.spec_from_file_location("_device_under_test", ROOT / "device.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    return module
+OLD = "192.0.2.15:30001"
+NEW = "192.0.2.15:30002"
+OTHER = "192.0.2.18:40001"
+ID = hashlib.sha256(b"serial").hexdigest()
 
 
-class ReconnectRemembersOnlineSerial(unittest.TestCase):
+class DeviceAddress(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addr = self.tmp / "addr"
-        self.subject = load_subject(self.addr)
-        self.subject._scan_ports = lambda host: []
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.addr = self.path / "addr"
+        self.addr.write_text(OLD)
+        self.binding = self.path / "device.id"
+        self.binding.write_text(ID)
+        for ctx in (
+            patch.multiple(config, DEVICE_SERIAL="", DATA_DIR=self.path, create=True),
+            patch.multiple(device, ADDR_FILE=self.addr, SERIAL=None, ACTIVE=False),
+            patch.object(device.time, "sleep"),
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.online = self.stub(device, "_serials", return_value=[])
+        self.ident = self.stub(portable, "identity", return_value=ID)
+        self.run = self.stub(device.subprocess, "run", return_value=Mock(stdout=""))
 
-    def test_wrong_candidate_not_persisted(self):
-        self.addr.write_text("10.0.0.1:33429")
-        with patch.object(self.subject.subprocess, "run"), \
-             patch.object(self.subject, "_serials",
-                          side_effect=lambda: ["10.0.0.9:38855"]):
-            self.assertTrue(self.subject.reconnect())
-        self.assertEqual(self.addr.read_text(), "10.0.0.9:38855")
+    def stub(self, owner, name, **kwargs):
+        ctx = patch.object(owner, name, **kwargs)
+        self.addCleanup(ctx.stop)
+        return ctx.start()
 
-    def test_online_candidate_is_persisted(self):
-        self.addr.write_text("10.0.0.9:38855")
-        with patch.object(self.subject.subprocess, "run"), \
-             patch.object(self.subject, "_serials",
-                          side_effect=lambda: ["10.0.0.9:38855"]):
-            self.assertTrue(self.subject.reconnect())
-        self.assertEqual(self.addr.read_text(), "10.0.0.9:38855")
+    def test_port_change(self):
+        config.DEVICE_SERIAL = OLD
+        self.online.side_effect = [[], [], [], [NEW]]
+        self.run.return_value.stdout = "adb-serial-x _adb-tls-connect._tcp. " + NEW
+        self.assertEqual(device.serial(), NEW)
+        self.assertEqual(self.addr.read_text(), NEW)
 
-    def test_usb_only_keeps_previous_address(self):
-        self.addr.write_text("10.0.0.9:38855")
-        with patch.object(self.subject.subprocess, "run"), \
-             patch.object(self.subject, "_serials", side_effect=lambda: ["USB0000000000001"]):
-            self.assertTrue(self.subject.reconnect())
-        self.assertEqual(self.addr.read_text(), "10.0.0.9:38855")
+    def test_new_ip_same_service(self):
+        self.run.return_value.stdout = "adb-serial-x _adb-tls-connect._tcp " + OTHER
+        self.assertEqual(device._addresses(OLD, ID), [OTHER])
 
-    def test_nothing_online_stays_offline(self):
-        self.addr.write_text("10.0.0.1:33429")
-        with patch.object(self.subject.subprocess, "run"), \
-             patch.object(self.subject, "_serials", side_effect=lambda: []):
-            self.assertFalse(self.subject.reconnect())
-        self.assertEqual(self.addr.read_text(), "10.0.0.1:33429")
+    def test_pairing_and_foreign_services_ignored(self):
+        self.run.return_value.stdout = (
+            "adb-other-x _adb-tls-connect._tcp "
+            + OTHER
+            + "\nadb-serial-x _adb-tls-pairing._tcp "
+            + NEW
+        )
+        self.assertEqual(device._addresses(OLD, ID), [])
 
+    def test_wrong_id_does_not_change_cache(self):
+        self.online.return_value = [NEW]
+        self.ident.return_value = "different"
+        with self.assertRaises(RuntimeError):
+            device.serial()
+        self.assertEqual(self.addr.read_text(), OLD)
+        self.assertIsNone(device.SERIAL)
 
-class ScanCandidatesAreBounded(unittest.TestCase):
-    """防火墙整段 accept 的主机会吐出上百个候选，把预检拖成空转。"""
+    def test_usb_preserves_network(self):
+        self.online.return_value = ["usb"]
+        self.assertEqual(device.serial(), "usb")
+        self.assertEqual(self.addr.read_text(), OLD)
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addr = self.tmp / "addr"
-        self.addr.write_text("10.0.0.1:30001")
-        self.subject = load_subject(self.addr)
+    def test_multiple_transports_ambiguous(self):
+        self.online.return_value = ["usb", OLD]
+        with self.assertRaises(RuntimeError):
+            device.serial()
 
-    def _listener(self, hang: bool) -> int:
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(8)
-        held = []
+    def test_matching_device_among_other_devices(self):
+        self.online.return_value = [NEW, OTHER]
+        self.ident.side_effect = lambda addr: ID if addr == NEW else "other"
+        self.assertEqual(device.serial(), NEW)
 
-        def serve():
-            while True:
-                try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    return
-                if hang:
-                    held.append(conn)
-                else:
-                    conn.close()
+    def test_explicit_usb_never_falls_back(self):
+        config.DEVICE_SERIAL = "usb"
+        self.online.return_value = [OLD]
+        with self.assertRaises(RuntimeError):
+            device.serial()
 
-        threading.Thread(target=serve, daemon=True).start()
-        self.addCleanup(srv.close)
-        return srv.getsockname()[1]
+    def test_alias_is_one_device(self):
+        self.online.return_value = ["adb-serial-xyz._adb-tls-connect._tcp", NEW]
+        self.assertEqual(device.serial(), NEW)
 
-    def test_silent_ports_are_dropped(self):
-        live = self._listener(hang=False)
-        silent = self._listener(hang=True)
-        self.assertEqual(self.subject._adb_like("127.0.0.1", [live, silent]), [live])
+    def test_connect_timeout_validated(self):
+        self.online.side_effect = [[], [OLD]]
+        self.run.side_effect = subprocess.TimeoutExpired("adb", 5)
+        self.assertEqual(device.serial(), OLD)
 
-    def test_scanned_candidates_are_capped(self):
-        self.subject._scan_ports = lambda host: list(range(30000, 30100))
-        self.subject._adb_like = lambda host, ports: list(ports)
-        tried = []
+    def test_no_discovery_without_binding(self):
+        self.binding.unlink()
+        with self.assertRaises(RuntimeError):
+            device.serial()
+        self.run.assert_called_once()
 
-        def fake_run(cmd, *args, **kwargs):
-            tried.append(cmd[-1])
+    def test_duplicate_addresses_bounded(self):
+        self.run.return_value.stdout = (
+            "adb-serial-x _adb-tls-connect._tcp " + NEW + "\n"
+        ) * 10
+        with self.assertRaises(RuntimeError):
+            device.serial()
+        self.assertEqual(
+            [
+                c.args[0][-1]
+                for c in self.run.call_args_list
+                if c.args[0][1] == "connect"
+            ],
+            [OLD, NEW],
+        )
 
-        with patch.object(self.subject.subprocess, "run", side_effect=fake_run), \
-             patch.object(self.subject, "_serials", side_effect=lambda: []):
-            self.assertFalse(self.subject.reconnect())
-        scanned = [t for t in tried if t.startswith("10.0.0.1:30")]
-        self.assertEqual(len(scanned), self.subject.MAX_SCAN_PER_HOST)
-
-    def test_port_sink_host_is_skipped(self):
-        self.subject._scan_ports = lambda host: list(range(30000, 30000 + self.subject.MAX_OPEN_PORTS + 1))
-        self.subject._adb_like = lambda host, ports: self.fail("端口全收的主机不该进入筛选")
-        tried = []
-
-        def fake_run(cmd, *args, **kwargs):
-            tried.append(cmd[-1])
-
-        with patch.object(self.subject.subprocess, "run", side_effect=fake_run), \
-             patch.object(self.subject, "_serials", side_effect=lambda: []):
-            self.assertFalse(self.subject.reconnect())
-        self.assertEqual([t for t in tried if t.startswith("10.0.0.1:")], ["10.0.0.1:30001"])
-
-    def test_budget_stops_connect_loop(self):
-        self.subject._scan_ports = lambda host: []
-        self.subject.RECONNECT_BUDGET = 0
-        with patch.object(self.subject.subprocess, "run",
-                          side_effect=AssertionError("预算耗尽后不该再连")), \
-             patch.object(self.subject, "_serials", side_effect=AssertionError("同上")):
-            self.assertFalse(self.subject.reconnect())
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_invalid_port_not_used(self):
+        for value in ["192.0.2.1:0", "192.0.2.1:65536", "-x", "192.0.2.1:80 foo"]:
+            self.assertIsNone(device._endpoint(value))

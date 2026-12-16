@@ -17,15 +17,19 @@ PKG = config.PKG
 
 
 def _serials() -> list[str]:
-    try:
-        result = subprocess.run(
-            ["adb", "devices"], capture_output=True, text=True, timeout=15,
-        )
-        if result.returncode:
-            raise RuntimeError("无法访问 ADB 服务，请检查宿主机连接")
-        out = result.stdout
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("adb devices 超时")
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["adb", "devices"], capture_output=True, text=True, timeout=8,
+            )
+            if result.returncode:
+                raise RuntimeError("无法访问 ADB 服务，请检查宿主机连接")
+            out = result.stdout
+            break
+        except subprocess.TimeoutExpired:
+            if attempt:
+                raise RuntimeError("读取 ADB 设备列表超时") from None
+            time.sleep(.5)
     rows = [line.split() for line in out.splitlines()[1:] if "\t" in line]
     online = [row[0] for row in rows if len(row) > 1 and row[1] == "device"]
     if not online and any("unauthorized" in row for row in rows):
@@ -33,158 +37,110 @@ def _serials() -> list[str]:
     return online
 
 
-def _serial() -> str:
-    found = _serials()
-    if not found and ADDR_FILE.exists():
-        import re
-        addr = ADDR_FILE.read_text().strip()
-        if re.fullmatch(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:[1-9][0-9]{0,4}", addr):
-            subprocess.run(["adb", "connect", addr], capture_output=True, timeout=12)
-            found = _serials()
-    if found:
-        import portable
-        return portable.select(found)
-    raise RuntimeError("没有可用的 adb 设备，请先 adb connect")
-
-
 ADDR_FILE = config.ADDR_FILE
 
 
-def remember(addr: str):
-    ADDR_FILE.write_text(addr)
-
-
-SCAN_RANGE = (30000, 50001)
-# 接上端口后对端多久内不出声就不再把它当 adbd 候选
-PROBE_TIMEOUT = 1.0
-MAX_SCAN_PER_HOST = 12
-# 开放端口多到这个程度的主机是端口全收的防火墙，不是手机，扫出来的结果没有意义
-MAX_OPEN_PORTS = 200
-# 一轮 reconnect 的总耗时上限，超了就交给预检的下一次重试
-RECONNECT_BUDGET = 90
-
-
-def _scan_ports(host, timeout=0.8, workers=800):
-    """扫出主机上所有开放端口。
-
-    无线调试端口每次重开都会变（实测 42153 → 41803 → 38951 → 42113），
-    mDNS 又被 AP 隔离阻断，扫端口是唯一能无人值守自愈的手段。
-    """
-    import socket
-    from concurrent.futures import ThreadPoolExecutor
-
-    def probe(p):
-        s = socket.socket()
-        s.settimeout(timeout)
-        try:
-            return p if s.connect_ex((host, p)) == 0 else None
-        except Exception:
-            return None
-        finally:
-            s.close()
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        return [p for p in ex.map(probe, range(*SCAN_RANGE)) if p]
-
-
-def _adb_like(host, ports, workers=64):
-    """只留下连上之后马上断开或应答的端口。
-
-    有的主机被防火墙整段 accept 下来却永不应答（实测 30253-30400 全开），
-    adb connect 每个都要干等 10 秒，一轮预检能拖到 20 分钟。真 adbd 收到
-    不合规的握手会立刻断开，所以用这个特征并行筛一遍，代价是无响应端口的
-    超时时间，而不是每个 10 秒。
-    """
-    import socket
-    from concurrent.futures import ThreadPoolExecutor
-
-    def ok(p):
-        s = socket.socket()
-        s.settimeout(PROBE_TIMEOUT)
-        try:
-            s.connect((host, p))
-            s.recv(1)
-            return p
-        except OSError:
-            return None
-        finally:
-            s.close()
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        return [p for p in ex.map(ok, ports) if p]
-
-
-def _mdns_candidates() -> list:
+def _endpoint(value):
+    from ipaddress import IPv4Address
     try:
-        mdns = subprocess.run(
-            ["adb", "mdns", "services"], capture_output=True, text=True, timeout=10,
-        ).stdout
-    except Exception:
+        host, port = value.strip().rsplit(":", 1)
+        host = IPv4Address(host)
+        if host.is_unspecified or host.is_multicast or not port.isdecimal() or not 0 < int(port) < 65536:
+            return None
+        return f"{host}:{int(port)}"
+    except ValueError:
+        return None
+
+
+def _announcements():
+    try:
+        proc = subprocess.run(["adb", "mdns", "services"], capture_output=True,
+                              text=True, timeout=5)
+    except subprocess.TimeoutExpired:
         return []
-    found = []
-    for line in mdns.splitlines():
-        if "_adb-tls-connect._tcp" not in line:
+    result = []
+    for line in proc.stdout.splitlines():
+        cols = line.split()
+        if len(cols) != 3 or cols[1].rstrip(".") != "_adb-tls-connect._tcp":
             continue
-        parts = line.split()
-        for i, p in enumerate(parts):
-            if p.startswith("_adb-tls-connect._tcp") and i + 1 < len(parts):
-                found.append(parts[i + 1])
-    return found
+        endpoint = _endpoint(cols[2])
+        if endpoint:
+            result.append((cols[0], endpoint))
+    return result
 
 
-def _try_connect(addrs, deadline) -> bool:
-    for addr in addrs:
-        if time.monotonic() > deadline:
-            return False
-        try:
-            subprocess.run(["adb", "connect", addr], capture_output=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            # 命令超时不代表没连上，adbd 的应答可能只是慢；下面照样验证一次
-            pass
-        time.sleep(1.2)
-        try:
-            online = _serials()
-        except RuntimeError:
-            continue
+def _addresses(saved, binding):
+    candidates = []
+    for name, addr in _announcements():
+        # Android 广播的服务名称仅用于筛选。连接成功后仍需核对设备标识。
+        serial = name.removeprefix("adb-").rsplit("-",1)[0]
+        same_id = name.startswith("adb-") and hashlib.sha256(serial.encode()).hexdigest() == binding
+        if same_id or (saved and addr.split(":")[0] == saved.split(":")[0]):
+            candidates.append(addr)
+    return list(dict.fromkeys(candidates))[:3]
+
+
+def _serial():
+    import portable
+    selected = getattr(config, "DEVICE_SERIAL", "").strip()
+    bound_file = config.DATA_DIR / "device.id"
+    binding = bound_file.read_text().strip() if bound_file.exists() else ""
+    saved = _endpoint(ADDR_FILE.read_text().strip()) if ADDR_FILE.is_file() else None
+    configured = _endpoint(selected)
+    if selected and not configured:
+        usb = portable.select(_serials())
+        if binding and portable.identity(usb) != binding:
+            raise RuntimeError("指定设备与已绑定设备不一致")
+        return usb
+
+    def accepted(online):
         if not online:
-            continue
-        # 记真正在线的那个地址，而不是刚试过的候选：候选项里混着别的机器/失效端口，
-        # 写进去下次启动就会拿着错地址去连
-        net = [s for s in online if ":" in s]
-        if addr in net:
-            remember(addr)
-        elif net:
-            remember(net[0])
-        return True
-    return False
+            return None
+        try:
+            target = portable.select(online)
+        except RuntimeError:
+            if selected and selected not in online:
+                return None
+            raise
+        if binding and portable.identity(target) != binding:
+            raise RuntimeError("在线设备与绑定手机不一致，停止连接")
+        if binding and _endpoint(target) and target != saved:
+            tmp = ADDR_FILE.with_name(ADDR_FILE.name+".tmp")
+            tmp.write_text(target)
+            tmp.replace(ADDR_FILE)
+        return target
 
-
-def reconnect() -> bool:
-    """断线自愈：上次地址 → mDNS → 端口扫描。
-
-    先试已知地址，连上了就不扫端口——扫一台主机的 2 万个端口要 20 秒左右，
-    每次预检都白付这个代价。
-    """
-    deadline = time.monotonic() + RECONNECT_BUDGET
-    known = []
-    if ADDR_FILE.exists():
-        known.append(ADDR_FILE.read_text().strip())
-    known.extend(_mdns_candidates())
-    known = [a for i, a in enumerate(known) if a and a not in known[:i]]
-
-    if _try_connect(known, deadline):
-        return True
-
-    scanned = []
-    for host in {a.rsplit(":", 1)[0] for a in known if ":" in a}:
-        ports = _scan_ports(host)
-        if len(ports) > MAX_OPEN_PORTS:
-            continue
-        for p in _adb_like(host, ports)[:MAX_SCAN_PER_HOST]:
-            addr = f"{host}:{p}"
-            if addr not in known:
-                scanned.append(addr)
-    return _try_connect(scanned, deadline)
+    target = accepted(_serials())
+    if target:
+        return target
+    primary = configured or saved
+    if not primary and not binding:
+        raise RuntimeError("首次连接请先通过 USB 或无线调试授权")
+    tried = set()
+    for step in range(3):
+        if step:
+            if not binding:
+                break
+            time.sleep(step)
+            target = accepted(_serials())
+            if target:
+                return target
+        candidates = list(dict.fromkeys([primary, saved if binding else None])) if not step else _addresses(primary,binding)
+        for addr in candidates:
+            if not addr or addr in tried:
+                continue
+            tried.add(addr)
+            try:
+                subprocess.run(["adb","connect",addr], capture_output=True,timeout=6)
+            except subprocess.TimeoutExpired:
+                pass
+            online = _serials()
+            if not binding and addr not in online:
+                continue
+            target = accepted(online)
+            if target:
+                return target
+    raise RuntimeError("未能连接绑定手机，请确认无线调试已开启、网络相同并核对当前端口")
 
 
 SERIAL = None
@@ -287,13 +243,19 @@ def _point(x, y):
 
 def _guard():
     import portable
-    if not ACTIVE or portable.identity(serial()) != (config.DATA_DIR / "device.id").read_text():
+    if not ACTIVE:
         raise RuntimeError("尚未通过设备检查")
-    size, _ = portable.parse_wm(sh("shell", "wm", "size").decode(), "size")
-    density, _ = portable.parse_wm(sh("shell", "wm", "density").decode(), "density")
+    # 在同一条 ADB 连接读取身份、屏幕和前台，避免每次触摸连续建立多条连接。
+    probe = sh("shell", "getprop ro.serialno; wm size; wm density; dumpsys window | grep mCurrentFocus")
+    lines = probe.decode(errors="ignore").splitlines()
+    if not lines or hashlib.sha256(lines[0].strip().encode()).hexdigest() != (config.DATA_DIR/"device.id").read_text():
+        raise RuntimeError("设备身份变化，停止操作")
+    state = "\n".join(lines[1:])
+    size, _ = portable.parse_wm(state,"size")
+    density, _ = portable.parse_wm(state,"density")
     if size != f"{PHYSICAL[0]}x{PHYSICAL[1]}" or int(density) != DPI:
         raise RuntimeError("屏幕尺寸已改变，停止点击")
-    if PKG + "/" not in activity():
+    if not any("mCurrentFocus" in row and PKG + "/" in row for row in lines):
         raise RuntimeError("目标应用不在前台，停止点击")
 
 
@@ -500,6 +462,8 @@ def preflight(verbose=True):
         raise RuntimeError("未找到目标应用")
     configure_viewport(portable.prepare(current))
     ACTIVE = True
+    if _endpoint(current):
+        ADDR_FILE.write_text(current)
     home()
     ensure_resolution()
     return True

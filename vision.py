@@ -1,5 +1,6 @@
 """视觉层：多模态模型调用 + 本地模板匹配。"""
 import base64
+import io
 import json
 import socket
 import time
@@ -37,7 +38,7 @@ TEMPLATE_DIR = config.MAA_DIR / "resource" / "image"
 LOCAL_TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
-def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str:
+def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=False) -> str:
     """调用多模态模型，失败时按 config.MODEL_CHAIN 逐个降级。
 
     每次尝试换一个模型而不是原样重试：模型服务端超时（今天遇到过 VL-8B 持续超时）
@@ -46,11 +47,16 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
     「查看提示」弹窗），模型会把它们当作同一道题一起看。
     """
     images = list(image) if isinstance(image, (list, tuple)) else [image]
-    jpg = config.SHOT_DIR / "send.jpg"
     parts = []
     for path in images:
-        Image.open(path).convert("RGB").save(jpg, quality=75)
-        b64 = base64.b64encode(jpg.read_bytes()).decode()
+        buf = io.BytesIO()
+        with Image.open(path) as img:
+            pixels = img.convert("RGB")
+            if live:
+                pixels = pixels.crop((36, int(img.height*.24), img.width-36, img.height-40))
+                pixels.thumbnail((540,960))
+            pixels.save(buf, format="JPEG", quality=80)
+        b64 = base64.b64encode(buf.getvalue()).decode()
         parts.append({"type": "image_url",
                       "image_url": {"url": "data:image/jpeg;base64," + b64}})
     body = json.dumps({
@@ -58,7 +64,7 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
             {"role": "system", "content": [{"type": "text", "text": prompt}]},
             {"role": "user", "content": parts},
         ],
-        "max_tokens": 300,
+        "max_tokens": 8 if live else 300,
     }).encode()
 
     chain = ([model] if model else []) + [m for m in config.MODEL_CHAIN if m != model]
@@ -71,7 +77,7 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
             URL, json.dumps(payload).encode(),
             {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
         )
-        for attempt in range(2):           # 网络抖动重试一次
+        for attempt in range(1 if live else 2):           # 网络抖动重试一次
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.load(resp)
@@ -88,7 +94,7 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False) -> str
                 break
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if attempt == 0:
+                if attempt == 0 and not live:
                     time.sleep(1.5)
 
     if not quiet:
@@ -276,6 +282,14 @@ def option_rows(screen):
     gray = ((band.min(axis=2)>=213) & (band.max(axis=2)<253)
             & (np.ptp(band,axis=2)<16))
     rows = np.flatnonzero(gray.mean(axis=1) > .68)
+    # 新版对战选项为浅灰实心行，中间文字可能把一行分成多段。
+    filled = np.flatnonzero(gray.mean(axis=1) > .33)
+    blocks = [g for g in np.split(filled, np.where(np.diff(filled)>5)[0]+1)
+              if 70 <= len(g) <= 155 and g[-1]-g[0] <= 160]
+    if (2 <= len(blocks) <= 6
+            and all(7 <= b[0]-a[-1] <= 60 for a,b in zip(blocks,blocks[1:]))
+            and all((band[g[0]:g[-1],:100,0]<120).sum()>40 for g in blocks)):
+        return [int((g[0]+g[-1])//2)+380 for g in blocks]
     borders = [float(group.mean()) + 380 for group in np.split(rows, np.where(np.diff(rows)>1)[0]+1)
                if 0 < len(group) <= 7]
     pairs = [(a,b) for a,b in zip(borders,borders[1:]) if 72 <= b-a <= 150]
@@ -284,3 +298,13 @@ def option_rows(screen):
     if any(not 7 <= c-b <= 60 for (_,b),(c,_) in zip(pairs,pairs[1:])):
         return []
     return [round((a+b)/2) for a,b in pairs]
+
+
+def choice_revealed(screen):
+    """对战已结算的题会出现绿色或红色整行，不再发送同题或点击剩余选项。"""
+    with Image.open(screen) as image:
+        rgb = np.asarray(image.convert("RGB"),dtype=np.int16)[380:-105,110:610]
+    r,g,b = np.moveaxis(rgb,2,0)
+    green = (g-r>35) & (g-b>35) & (g>140)
+    red = (r-g>60) & (r-b>45) & (r>155)
+    return bool(np.count_nonzero((green|red).mean(axis=1)>.65) >= 42)
