@@ -1,4 +1,5 @@
-# 学习强国自动任务控制台
+# xxqg-auto R5 · 学习强国自动化控制台
+
 
 [![GitHub stars](https://img.shields.io/github/stars/yuanzeli695-byte/xxqg-auto?style=flat-square)](https://github.com/yuanzeli695-byte/xxqg-auto/stargazers)
 [![GitHub forks](https://img.shields.io/github/forks/yuanzeli695-byte/xxqg-auto?style=flat-square)](https://github.com/yuanzeli695-byte/xxqg-auto/network/members)
@@ -7,24 +8,34 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-Experimental-3DDC84?style=flat-square&logo=android&logoColor=white)
 
-通过 ADB 驱动手机，自动完成学习强国的日常积分任务。带一个本地 Web 控制台：实时查看各项进度、日志与手机画面，也可以逐项或一键触发。
+基于 Python 的 Android 真机自动化工具。通过本地 Web 控制台检查设备、查看任务进度和日志，支持单项运行、定时执行和只补零分。
 
-代码结构上，`server` 与 `runner` 只通过**子进程 stdout 的 JSON Lines** 耦合，因此 runner 可以脱离控制台单独用 cron 运行。
+![R5 浅色控制台，显示今日积分、累计积分、下次运行、九项进度和手机截图](docs/screenshots/console.png)
 
-## 截图
+左侧显示最近一次核验的积分，右侧显示执行器上次保存的手机截图。两者的采集时间可能不同。
 
-| 控制台 | 积分进度 |
-|---|---|
-| ![控制台](docs/screenshots/console.png) | ![积分规则](docs/screenshots/points-rules.png) |
+[竖版控制台](docs/screenshots/console-portrait.png) · [手机积分页](docs/screenshots/score-r5.png) · [真机验收记录](docs/android-checklist.md) · [朋友圈配图与文案](docs/media/wechat/) · [抖音配图与文案](docs/media/douyin/)
 
-| 每日答题（文本填空） | 积分汇总 |
-|---|---|
-| ![每日答题](docs/screenshots/daily-quiz.png) | ![积分页](docs/screenshots/phone-score.png) |
+## 技术栈与执行流程
+
+| 环节 | 实现 |
+| --- | --- |
+| 任务调度 | Docker 在本机运行服务。FastAPI 接收浏览器请求，启动 Python 执行器。 |
+| 设备连接 | 执行器通过 ADB 连接已授权手机，获取截图和 UIAutomator 控件树。 |
+| 页面定位 | 优先读取控件位置。需要图像定位时，Pillow 等比缩放截图，NumPy 和 SciPy 做模板匹配与色块识别。 |
+| 视觉答题 | 视觉模型返回选项序号，执行器将序号映射到屏幕坐标，再通过 ADB 点击。实时对战会在点击前复核题面。 |
+| 积分与日志 | 执行前后对比单项积分，结果写入 SQLite。执行器通过 JSON Lines 输出事件，FastAPI 通过 SSE 将日志推送到浏览器。 |
+
+执行器也可脱离控制台单独运行，见[命令行用法](#命令行用法)。
+
+## 真机实测
+
+荣耀 70，Android 14，原生 1080 × 2400。2026 年 12 月 16 日累计 **42 分**，九项中八项得分、七项满分。结果包含分项调试、人工复核和补测，强国运动依赖真实步数。
 
 ## 功能
 
 - **积分项目**：登录、选读文章、视听学习、每日答题、趣味答题、订阅、发表观点、本地频道、强国运动（需真实步数，不代跑）。
-- **视觉识别**：用模板匹配（NCC）定位按钮与选项，用视觉大模型（Qwen3-VL）理解题目、判断题型。
+- **视觉识别**：用模板匹配（NCC）定位按钮与选项，通过可配置的视觉模型理解题目，支持 Qwen3-VL 或 Kedaya 的 DeepSeek Flash。
 - **答题兜底**：每日答题支持单选、多选、文本填空三种形态；提交后按题号区域是否变化校验是否真正完成。
 - **积分核对**：每项跑完后重新读积分页，只按该项自身增量记录，避免积分延迟串项。
 - **防误操作**：识别「退出答题」弹窗并自动点「继续」；本地频道自动关闭地区切换提示；已订阅平台不重复点击。
@@ -57,6 +68,7 @@ xxqg-auto/
 ├── tasks/                 9 个任务模块
 ├── templates/             模板匹配用的按钮/弹窗截图
 ├── tests/                 解析与回归测试
+├── docs/media/            朋友圈和抖音图文素材
 ├── docs/screenshots/      README 用图
 ├── config.example.py      配置样例（复制为 config.py 后填写）
 └── data/                  运行时数据：state.json、app.db、run.log、addr（不入库）
