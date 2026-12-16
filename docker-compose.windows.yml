@@ -27,5 +27,6 @@ services:
       ADB_SERVER_SOCKET: "tcp:host.docker.internal:5037"
     volumes:
       - ./config.py:/app/config.py:ro
+      - ${XXQG_SECRETS_DIR:-./.secrets}:/run/xxqg:ro
       - ./data:/app/data
       - ./shots:/shots

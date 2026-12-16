@@ -321,7 +321,16 @@ def focus_comment():
 def tap_control(labels, row=None, expected_text=None):
     _guard()
     xml = sh("exec-out", "uiautomator", "dump", "/dev/tty", timeout=15, retry=0)
-    tap(*control_center(xml.decode(errors="replace"), labels, row, expected_text))
+    point = control_center(xml.decode(errors="replace"), labels, row, expected_text)
+    if labels.intersection({"发布", "订阅", "+订阅"}):
+        from tasks import reserve_action
+        if not getattr(config, "ALLOW_SOCIAL", False):
+            raise RuntimeError("评论和订阅未开启")
+        if "发布" in labels:
+            reserve_action("comment", 1)
+        else:
+            reserve_action("subscribe", 2)
+    tap(*point)
 
 
 def tap(x, y):

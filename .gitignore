@@ -29,3 +29,6 @@ config.py
 
 # 仅本地迁移说明
 MIGRATE.md
+
+.secrets/
+*.dpapi

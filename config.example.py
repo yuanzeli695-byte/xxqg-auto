@@ -23,6 +23,7 @@ LOCK_FILE = DATA_DIR / "run.lock"
 # Windows/macOS 的 Docker Desktop 必须绑 0.0.0.0 才能通过端口映射访问
 BIND_HOST = os.environ.get("XXQG_BIND", "127.0.0.1")
 
+PROVIDER = "siliconflow"  # 可改为 kedaya，使用独立的密钥文件
 API_KEY = os.environ.get(
     "XXQG_API_KEY",
     "sk-REPLACE_WITH_YOUR_KEY",
@@ -41,6 +42,15 @@ MODEL_CHAIN = [
     MODEL_MAA,
     "Qwen/Qwen3-VL-8B-Instruct",
 ]
+
+if PROVIDER == "kedaya":
+    key_file = Path(os.getenv("XXQG_KEDAYA_KEY_FILE", "/run/xxqg/kedaya.key"))
+    API_KEY = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else ""
+    URL = "https://kedaya.ai/v1/chat/completions"
+    MODEL_FAST = MODEL_SMART = MODEL_MAA = "deepseek-flash"
+    MODEL_CHAIN = [MODEL_FAST]
+elif PROVIDER != "siliconflow":
+    raise ValueError("不支持的模型服务")
 
 PKG = "cn.xuexi.android"
 IME_ADB = "com.android.adbkeyboard/.AdbIME"
@@ -67,3 +77,4 @@ ALLOW_DISPLAY_CHANGE = False  # 同意临时调整分辨率、密度与浅色模
 ALLOW_SOCIAL = False          # 评论与订阅
 AUTO_RUN = False              # 手动验证通过后再开启定时
 MULTISCALE = True  # 原尺寸不够确定时尝试 ±5% 和 ±10%
+SCHEDULE_TASKS = "missing"  # 定时仅补零分。设为 all 则执行所有可用项目。

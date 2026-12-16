@@ -38,6 +38,11 @@ TEMPLATE_DIR = config.MAA_DIR / "resource" / "image"
 LOCAL_TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=False) -> str:
     """调用多模态模型，失败时按 config.MODEL_CHAIN 逐个降级。
 
@@ -61,25 +66,31 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=F
                       "image_url": {"url": "data:image/jpeg;base64," + b64}})
     body = json.dumps({
         "messages": [
-            {"role": "system", "content": [{"type": "text", "text": prompt}]},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": parts},
         ],
         "max_tokens": 8 if live else 300,
     }).encode()
 
+    kedaya = getattr(config, "PROVIDER", "") == "kedaya"
+    if kedaya and (not API_KEY or URL != "https://kedaya.ai/v1/chat/completions"):
+        raise RuntimeError("请检查 Kedaya 密钥文件及服务地址")
+    opener = urllib.request.build_opener(_NoRedirect())
     chain = ([model] if model else []) + [m for m in config.MODEL_CHAIN if m != model]
     tried, last_error = [], "未知"
     for candidate in chain[:max(1, tries)]:
         tried.append(candidate.split("/")[-1])
         payload = json.loads(body)
         payload["model"] = candidate
+        if kedaya:
+            payload["thinking"] = {"type":"disabled"}
         req = urllib.request.Request(
             URL, json.dumps(payload).encode(),
             {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
         )
-        for attempt in range(1 if live else 2):           # 网络抖动重试一次
+        for attempt in range(1 if live or kedaya else 2):           # 网络抖动重试一次
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with opener.open(req, timeout=timeout) as resp:
                     data = json.load(resp)
                 content = (data["choices"][0]["message"]["content"] or "").strip()
                 if content:
@@ -87,14 +98,13 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=F
                 last_error = "空响应"
                 break
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "ignore")[:160]
-                last_error = f"HTTP {exc.code} {detail}"
+                last_error = f"HTTP {exc.code}"
                 if exc.code in (401, 402, 403):
                     break                  # 凭证/余额问题，换模型也没用
                 break
             except Exception as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
-                if attempt == 0 and not live:
+                last_error = type(exc).__name__
+                if attempt == 0 and not live and not kedaya:
                     time.sleep(1.5)
 
     if not quiet:

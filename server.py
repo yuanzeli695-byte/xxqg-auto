@@ -224,8 +224,19 @@ def api_state():
     st["pending_restore"] = (config.DATA_DIR / "restore.json").exists() and not running
     st["tasks"] = task_state
     st["items"] = last_items
+    if not running and not last_items:
+        try:
+            proof = json.loads((config.DATA_DIR / "coverage.json").read_text())
+            if proof["date"] == datetime.date.today().isoformat():
+                st["items"] = proof["items"]
+                last_score.update(today=proof["today"], total=proof["total"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     st["score"] = last_score
     st["logs"] = seq_counter["n"]
+    st["model"] = config.MODEL_FAST
+    st["provider"] = getattr(config,"PROVIDER","siliconflow")
+    st["schedule_tasks"] = getattr(config,"SCHEDULE_TASKS","all")
     st["social"] = getattr(config, "ALLOW_SOCIAL", False)
     st["next_run"] = f"{config.SCHEDULE_HOUR:02d}:{config.SCHEDULE_MINUTE:02d}" if getattr(config, "AUTO_RUN", False) else "关闭"
     return st
@@ -306,12 +317,18 @@ def _today_scored() -> bool:
     return bool(row and (row[0] or 0) > 0)
 
 
-def scheduler():
-    """每天 00:10 自动跑全部任务。
+def _covered_today(today):
+    try:
+        proof = json.loads((config.DATA_DIR / "coverage.json").read_text())
+        if proof["date"] != today:
+            return False
+        return all(proof["items"][task["name"]][0] > 0 for task in api_tasks())
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return False
 
-    手机重启后无线调试会关闭、端口会变，零点档经常连不上，
-    所以 08/12/18 点各留一个补跑档，只要当天还没得分就重试。
-    """
+
+def scheduler():
+    """按配置运行主档和补跑档。补零分模式按当天项目覆盖情况跳过。"""
     while True:
         now = datetime.datetime.now()
         today = now.strftime("%Y-%m-%d")
@@ -319,10 +336,14 @@ def scheduler():
         if (now.hour in RETRY_HOURS
                 and now.minute >= config.SCHEDULE_MINUTE
                 and slot not in _slots()):
-            if now.hour == RETRY_HOURS[0] or not _today_scored():
+            mode = getattr(config, "SCHEDULE_TASKS", "all")
+            if mode == "missing" and _covered_today(today):
+                _mark_slot(slot)
+                push("[定时] 今日已覆盖全部开启项目，跳过")
+            elif mode == "missing" or now.hour == RETRY_HOURS[0] or not _today_scored():
                 _mark_slot(slot)
                 try:
-                    launch("all")
+                    launch(mode)
                     push(f"[定时] {today} {now.hour:02d} 点档自动任务已启动")
                 except HTTPException as exc:
                     push(f"[定时] 跳过：{exc.detail}")

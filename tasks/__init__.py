@@ -15,3 +15,21 @@ class Task:
 
     def __repr__(self):
         return f"<Task {self.name}>"
+
+
+def reserve_action(action, limit):
+    """持有运行锁时，点击之前记录每日次数。响应不明确时不重复提交。"""
+    import datetime
+    import json
+    import config
+    path = config.DATA_DIR / "social-count.json"
+    today = datetime.date.today().isoformat()
+    state = json.loads(path.read_text()) if path.exists() else {}
+    if state.get("date") != today:
+        state = {"date": today}
+    if state.get(action, 0) >= limit:
+        raise RuntimeError("已达到今日操作上限，请人工核对账号状态")
+    state[action] = state.get(action, 0) + 1
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)

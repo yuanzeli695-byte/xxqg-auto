@@ -246,6 +246,7 @@ def execute(args, conn, run_id, totals):
         return 1, "任务不可用，请检查任务名和评论、订阅开关"
     if not device.preflight():
         return 1, "预检失败"
+    scoring_date = now()[:10]
     before = score.read(force=True)
     emit({"t": "state", "phase": "running", "score": before.get("today"),
           "total": before.get("total")})
@@ -261,6 +262,8 @@ def execute(args, conn, run_id, totals):
     partial = False
 
     for name in names:
+        if now()[:10] != scoring_date:
+            return 2, "日期已变化，本轮停止，请重新核分"
         if _stop:
             emit({"t": "log", "msg": "已请求停止，提前结束"})
             break
@@ -296,6 +299,14 @@ def execute(args, conn, run_id, totals):
     conn.commit()
     if missing:
         checked = score.read_items(force=True)
+        if (scoring_date == now()[:10] and set(checked) == set(config.CAPS)
+                and final.get("total") is not None
+                and sum(v[0] for v in checked.values()) == final.get("today")):
+            path = config.DATA_DIR / "coverage.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(date=scoring_date, items=checked,
+                                     total=final["total"], today=final["today"])))
+            tmp.replace(path)
         unverified = [name for name in names if not checked.get(name, (0,0))[0]]
         if unverified:
             return 2, "仍为零分或无法核实：" + "、".join(unverified)

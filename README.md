@@ -71,6 +71,12 @@ cp config.example.py config.py
 # 编辑 config.py，把 sk-REPLACE_WITH_YOUR_KEY 换成自己的 SiliconFlow Key
 ```
 
+### 可选的 Kedaya 付费接口
+
+仅在本地 config.py 将 PROVIDER 设为 kedaya。将密钥作为单行纯文本保存在项目外、只有当前用户可读的目录中，文件名为 kedaya.key。将目录绝对路径写入本地 .env 的 XXQG_SECRETS_DIR。Compose 会把该目录只读挂载到容器的 /run/xxqg。密钥目录只应包含这一个文件。原生 Python 运行时可用 XXQG_KEDAYA_KEY_FILE 指定文件。
+
+该配置使用 deepseek-flash 的视觉接口，不会把请求转发至其他服务。请先确认密钥有对应的模型权限。定时任务可能发送截图并按量计费。启用 ALLOW_SOCIAL 会操作真实账号。发布与订阅在点击前分别记录每日次数，最多一条评论和两次订阅，即使响应不明也会保留记录。
+
 ### 1. 手机端
 
 1. 打开开发者选项，启用 USB 调试和无线调试。
@@ -171,7 +177,7 @@ python3 runner.py --force --tasks "选读文章"
 
 ## 定时
 
-启用定时后，默认每天 `00:10` 执行已开启任务。当天尚未得分时在主档之后的 8、12、18 点同分钟补跑，可用环境变量 `XXQG_HOUR` / `XXQG_MINUTE` 调整。容器内时区固定为 `Asia/Shanghai`。
+启用定时后，默认每天 `00:10` 仅补零分项目。未确认全部开启项目得分时，在主档之后的 8、12、18 点同分钟补跑，可用环境变量 `XXQG_HOUR` / `XXQG_MINUTE` 调整。容器内时区固定为 `Asia/Shanghai`。
 
 建议不要在临近午夜时启动长任务（阅读约需 28 分钟），跨过 0 点后「今日」会重置，导致分数被记到新的一天。
 

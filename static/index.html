@@ -57,6 +57,7 @@
   <span class="chip">今日 <b id="today">–</b></span>
   <span class="chip">累计 <b id="total">–</b></span>
   <span class="chip">下次 <b id="next">--:--</b></span>
+  <span id="model" class="chip"></span>
   <span class="spacer"></span>
   <button onclick="checkDevice(false)">检查设备</button>
   <button id="restore" onclick="checkDevice(true)">恢复设置</button>
@@ -101,6 +102,7 @@ async function refresh(){
   try {
     const s = await (await fetch('/api/state')).json();
     running = !!s.running;
+    document.getElementById('model').textContent = [s.provider, s.model].filter(Boolean).join(' · ');
     document.getElementById('dot').className = 'dot' + (running ? ' on' : '');
     document.getElementById('phase').textContent =
       running ? ('运行中' + (s.task ? '：' + s.task : '')) : ({done:'已完成',partial:'部分完成',cancelled:'已取消',error:'未通过'}[s.phase] || '空闲');

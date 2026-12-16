@@ -9,5 +9,6 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./config.py:/app/config.py:ro
+      - ${XXQG_SECRETS_DIR:-./.secrets}:/run/xxqg:ro
       - ./data:/app/data                    # state.json / app.db / run.log / addr
       - ./shots:/shots                      # 截图
