@@ -122,7 +122,7 @@ class DeviceAddress(unittest.TestCase):
         self.run.return_value.stdout = (
             "adb-serial-x _adb-tls-connect._tcp " + NEW + "\n"
         ) * 10
-        with self.assertRaises(RuntimeError):
+        with patch.object(device, "_direct_addresses", return_value=[]), self.assertRaises(RuntimeError):
             device.serial()
         self.assertEqual(
             [
@@ -136,3 +136,37 @@ class DeviceAddress(unittest.TestCase):
     def test_invalid_port_not_used(self):
         for value in ["192.0.2.1:0", "192.0.2.1:65536", "-x", "192.0.2.1:80 foo"]:
             self.assertIsNone(device._endpoint(value))
+
+    def test_direct_lookup_after_empty_broadcast(self):
+        self.online.side_effect = [[], [], [], [], [NEW]]
+        with patch.object(device, "_direct_addresses", return_value=[NEW]) as lookup:
+            self.assertEqual(device.serial(), NEW)
+            lookup.assert_called_once_with(OLD, ID)
+        self.assertEqual(self.addr.read_text(), NEW)
+
+    def test_direct_dns_service_filter(self):
+        import dns.message
+        import dns.rrset
+        service = "_adb-tls-connect._tcp.local."
+        reply = dns.message.make_response(dns.message.make_query(service, "PTR"))
+        for name, port in [("adb-serial-a", 30001), ("adb-serial-a\\032\\0402\\041", 30002),
+                           ("adb-foreign-b", 30003)]:
+            instance = name + "." + service
+            reply.answer.append(dns.rrset.from_text(service, 10, "IN", "PTR", instance))
+            reply.additional.append(dns.rrset.from_text(instance, 10, "IN", "SRV",
+                                                       f"0 0 {port} phone.local."))
+        with patch("socket.socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.return_value = reply.to_wire()
+            self.assertEqual(device._direct_addresses(OLD, ID), [NEW, OLD])
+            sock.connect.assert_called_once_with(("192.0.2.15", 5353))
+            sock.recv.return_value = b"broken"
+            self.assertEqual(device._direct_addresses(OLD, ID), [])
+            sock.recv.side_effect = TimeoutError()
+            self.assertEqual(device._direct_addresses(OLD, ID), [])
+
+    def test_no_direct_query_without_private_bound_address(self):
+        with patch("socket.socket") as factory:
+            for saved, binding in [(OLD, ""), ("8.8.8.8:12345", ID), (None, ID)]:
+                self.assertEqual(device._direct_addresses(saved, binding), [])
+            factory.assert_not_called()

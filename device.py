@@ -69,6 +69,54 @@ def _announcements():
     return result
 
 
+def _direct_addresses(saved, binding):
+    """跨网段收不到组播时，仅向已绑定手机的上次地址查询 DNS-SD。"""
+    import socket
+    from ipaddress import IPv4Address
+
+    if not saved or not binding or not _endpoint(saved):
+        return []
+    host = saved.split(":")[0]
+    ip = IPv4Address(host)
+    if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return []
+    try:
+        import dns.exception
+        import dns.message
+        import dns.rdatatype
+    except ImportError:
+        return []
+    query = dns.message.make_query("_adb-tls-connect._tcp.local.", "PTR", id=0, flags=0)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(1.5)
+            sock.connect((host, 5353))
+            sock.send(query.to_wire())
+            reply = dns.message.from_wire(sock.recv(8192))
+    except (OSError, dns.exception.DNSException, ValueError):
+        return []
+    if not reply.flags & dns.flags.QR or reply.rcode():
+        return []
+    service = query.question[0].name
+    instances = {r.target for rr in reply.answer if rr.name == service and rr.ttl
+                 and rr.rdtype == dns.rdatatype.PTR for r in rr}
+    result = []
+    # 部分手机同时保留旧端口和带 (2) 等后缀的新记录。优先尝试后面的记录。
+    for rr in reversed(reply.answer + reply.additional):
+        if not rr.ttl or rr.rdtype != dns.rdatatype.SRV or rr.name not in instances:
+            continue
+        if rr.name.parent() != service:
+            continue
+        label = rr.name.labels[0]
+        serial, sep, suffix = label[4:].rpartition(b"-")
+        if not label.startswith(b"adb-") or not sep or not suffix or hashlib.sha256(serial).hexdigest() != binding:
+            continue
+        for record in rr:
+            if record.port and record.target.labels != (b"",):
+                result.append(f"{host}:{record.port}")
+    return list(dict.fromkeys(result))[:4]
+
+
 def _addresses(saved, binding):
     candidates = []
     for name, addr in _announcements():
@@ -100,9 +148,10 @@ def wireless_status():
     if not bound.is_file():
         return "尚未绑定设备"
     saved = _endpoint(ADDR_FILE.read_text()) if ADDR_FILE.exists() else None
-    if _addresses(saved, bound.read_text().strip()):
+    binding = bound.read_text().strip()
+    if _addresses(saved, binding) or _direct_addresses(saved, binding):
         return "发现候选调试端口，连接时校验手机身份"
-    return "未发现匹配的 mDNS 广播，请核对无线调试端口与 Wi-Fi"
+    return "未发现匹配的调试服务，请检查无线调试开关与 Wi-Fi"
 
 
 def _serial(*, remember=True):
@@ -167,6 +216,8 @@ def _connect(remember):
             if target:
                 return target
         candidates = list(dict.fromkeys([primary, saved if binding else None])) if not step else _addresses(primary,binding)
+        if step == 2:
+            candidates = _direct_addresses(saved or primary, binding) + candidates
         for addr in candidates:
             if not addr or addr in tried:
                 continue

@@ -113,7 +113,7 @@ def read_history(limit=30):
 
 
 class RunReq(BaseModel):
-    tasks: list[str] | str = "all"
+    tasks: list[str] | str = "maximize"
     force: bool = False
 
 
@@ -244,7 +244,7 @@ def api_state():
     st["logs"] = seq_counter["n"]
     st["model"] = config.MODEL_FAST
     st["provider"] = getattr(config,"PROVIDER","siliconflow")
-    st["schedule_tasks"] = getattr(config,"SCHEDULE_TASKS","all")
+    st["schedule_tasks"] = getattr(config,"SCHEDULE_TASKS","maximize")
     st["social"] = getattr(config, "ALLOW_SOCIAL", False)
     st["next_run"] = f"{config.SCHEDULE_HOUR:02d}:{config.SCHEDULE_MINUTE:02d}" if getattr(config, "AUTO_RUN", False) else "关闭"
     return st
@@ -325,11 +325,16 @@ def _today_scored() -> bool:
     return bool(row and (row[0] or 0) > 0)
 
 
-def _covered_today(today):
+def _covered_today(today, mode="missing"):
     try:
         proof = json.loads((config.DATA_DIR / "coverage.json").read_text())
         if proof["date"] != today:
             return False
+        if mode == "maximize":
+            from tasks import settled
+            return all(proof["items"][task["name"]][1] == task["cap"]
+                       and settled(task["name"], proof["items"][task["name"]][0], task["cap"])
+                       for task in api_tasks())
         return all(proof["items"][task["name"]][0] > 0 for task in api_tasks())
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return False
@@ -344,11 +349,11 @@ def scheduler():
         if (now.hour in RETRY_HOURS
                 and now.minute >= config.SCHEDULE_MINUTE
                 and slot not in _slots()):
-            mode = getattr(config, "SCHEDULE_TASKS", "all")
-            if mode == "missing" and _covered_today(today):
+            mode = getattr(config, "SCHEDULE_TASKS", "maximize")
+            if mode in ("missing", "maximize") and _covered_today(today, mode):
                 _mark_slot(slot)
-                push("[定时] 今日已覆盖全部开启项目，跳过")
-            elif mode == "missing" or now.hour == RETRY_HOURS[0] or not _today_scored():
+                push("[定时] 今日已达到设定目标，跳过")
+            elif mode in ("missing", "maximize") or now.hour == RETRY_HOURS[0] or not _today_scored():
                 _mark_slot(slot)
                 try:
                     launch(mode)

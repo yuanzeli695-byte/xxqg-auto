@@ -33,3 +33,8 @@ def reserve_action(action, limit):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(path)
+
+
+def settled(name, points, cap):
+    """积分页规则：双人/四人赛只按首局结算，未胜的 8 分不能靠重赛补齐。"""
+    return points == cap or (name == "趣味答题" and (points, cap) == (8, 10))

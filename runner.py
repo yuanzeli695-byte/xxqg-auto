@@ -26,6 +26,7 @@ import config
 import device
 import portable
 import score
+from tasks import settled
 
 TASKS = {}
 
@@ -135,7 +136,7 @@ def run_one(task, items, before_today, conn, run_id):
     device.ensure_resolution()
 
     # 按单项分数算增量：积分有延迟，用今日总分会把上一任务的分数记到这一项
-    before_pair = score.read_items(force=True).get(task.name) or items.get(task.name)
+    before_pair = items.get(task.name) or score.read_items(force=True).get(task.name)
     try:
         ok = task.run()
     except Exception:
@@ -229,13 +230,13 @@ def run_with_recovery(args, conn, run_id, totals):
             return 2, "已恢复连接，强制任务请核分后手动重启"
         resume_day = day
         score._cache.update(ts=0, data=None, items=None, items_ts=0)
-        emit({"t": "log", "msg": "[重连] 身份验证通过，重新核分后只补原范围内的零分项"})
+        emit({"t": "log", "msg": "[重连] 身份验证通过，重新核分后按原任务范围和补分策略继续"})
 
 
 def main():
     global JSON_MODE
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tasks", default="all")
+    parser.add_argument("--tasks", default="maximize")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
@@ -287,10 +288,11 @@ def main():
 def execute(args, conn, run_id, totals, resume_day=None):
     if not config.API_KEY or "REPLACE_WITH" in config.API_KEY:
         return 1, "请先配置视觉模型密钥"
-    missing = args.tasks == "missing" or resume_day is not None
-    if missing and args.force:
-        return 1, "补零分模式不能强制重跑"
-    names = list(TASKS) if args.tasks in ("all", "missing") else [n.strip() for n in args.tasks.split(",")]
+    maximize = args.tasks == "maximize"
+    missing = args.tasks == "missing" or (resume_day is not None and not maximize)
+    if (missing or maximize) and args.force:
+        return 1, "补分模式不能强制重跑"
+    names = list(TASKS) if args.tasks in ("all", "missing", "maximize") else [n.strip() for n in args.tasks.split(",")]
     if not names or any(n not in TASKS for n in names):
         return 1, "任务不可用，请检查任务名和评论、订阅开关"
     if not device.preflight():
@@ -306,9 +308,9 @@ def execute(args, conn, run_id, totals, resume_day=None):
 
     if not items or before.get("today") is None:
         return 1, "无法确认初始积分，停止操作"
-    if resume_day and (set(items) != set(config.CAPS)
+    if (resume_day or maximize) and (set(items) != set(config.CAPS)
                        or sum(pair[0] for pair in items.values()) != before["today"]):
-        return 2, "重连后明细与总分不一致，暂停操作"
+        return 2, "明细与总分不一致，暂停操作"
     today = before["today"]
     conn.execute("UPDATE runs SET score_before=COALESCE(score_before,?) WHERE id=?",
                  (today, run_id))
@@ -316,7 +318,10 @@ def execute(args, conn, run_id, totals, resume_day=None):
     fails = 0
     partial = False
 
-    for name in names:
+    queue = list(names)
+    retried = set()
+    while queue:
+        name = queue.pop(0)
         if now()[:10] != scoring_date:
             return 2, "日期已变化，本轮停止，请重新核分"
         if _stop:
@@ -327,20 +332,25 @@ def execute(args, conn, run_id, totals, resume_day=None):
             partial = True
             emit({"t": "log", "msg": f"未知任务 {name}"})
             continue
-        if missing:
+        if missing or maximize:
             pair = items.get(name)
             if pair is None:
                 partial = True
                 emit({"t": "log", "msg": f">>> {name} 无法核实分数，跳过"})
                 continue
-            if pair[0] != 0:
+            if maximize and settled(name, pair[0], config.CAPS[name]):
+                status = "已满分" if pair[0] == config.CAPS[name] else "首局已结算 8/10"
+                emit({"t": "log", "msg": f">>> {name} {status}，跳过"})
+                continue
+            if missing and pair[0] != 0:
                 emit({"t": "log", "msg": f">>> {name} 今日已有积分，跳过"})
                 continue
-        if resume_day and name in ("订阅", "发表观点"):
+        if (resume_day or maximize) and name in ("订阅", "发表观点"):
             record = config.DATA_DIR / "social-count.json"
             actions = json.loads(record.read_text()) if record.exists() else {}
             key = "subscribe" if name == "订阅" else "comment"
-            if actions.get("date") == resume_day and actions.get(key, 0):
+            if (actions.get("date") == scoring_date and actions.get(key, 0)
+                    and (resume_day or actions[key] > pair[0])):
                 emit({"t": "log", "msg": f">>> {name} 已有提交记录，等待到账，跳过"})
                 continue
         if not args.force and not task.available(items):
@@ -350,7 +360,14 @@ def execute(args, conn, run_id, totals, resume_day=None):
         today, gained = run_one(task, items, today, conn, run_id)
         partial |= not gained
         fails = 0 if gained else fails + 1
-        if fails >= 3:
+        if maximize:
+            emit({"t": "items", "items": items})
+            # 有实际增量才追加一次，先让其余项目跑完。社交操作不入重试队列。
+            if (gained and name in ("选读文章", "视听学习", "每日答题")
+                    and name not in retried and items[name][0] < config.CAPS[name]):
+                queue.append(name)
+                retried.add(name)
+        if fails >= 3 and not maximize:
             emit({"t": "log", "msg": "连续三项未得分，中止"})
             break
 
@@ -358,7 +375,7 @@ def execute(args, conn, run_id, totals, resume_day=None):
     totals.update(final)
     conn.execute("UPDATE runs SET score_after=? WHERE id=?", (final.get("today"), run_id))
     conn.commit()
-    if missing:
+    if missing or maximize:
         checked = score.read_items(force=True)
         verified = (scoring_date == now()[:10] and set(checked) == set(config.CAPS)
                     and final.get("total") is not None
@@ -370,6 +387,16 @@ def execute(args, conn, run_id, totals, resume_day=None):
                                      total=final["total"], today=final["today"])))
             tmp.replace(path)
             emit({"t": "items", "items": checked})
+        if maximize:
+            if not verified:
+                return 2, "最终明细与总分未能核实"
+            gaps = [f"{n} {checked[n][0]}/{config.CAPS[n]}" for n in names
+                    if not settled(n, checked[n][0], config.CAPS[n])]
+            if gaps:
+                return 2, "仍未满分：" + "、".join(gaps)
+            if checked.get("趣味答题", (0,))[0] == 8:
+                return 0, "趣味答题首局结算 8/10，其余开启项目已满分"
+            return 0, "已核实全部开启项目满分"
         unverified = [name for name in names if not checked.get(name, (0,0))[0]]
         if unverified:
             return 2, "仍为零分或无法核实：" + "、".join(unverified)

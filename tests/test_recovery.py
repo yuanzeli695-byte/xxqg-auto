@@ -125,3 +125,81 @@ class RecoveryTest(unittest.TestCase):
             result = self.runner.execute(self.args, self.conn, 1, {}, self.runner.now()[:10])
             self.assertEqual(result[0], 2)
             run.assert_not_called()
+
+    def test_maximize_resumes_partial_but_not_full(self):
+        self.args.tasks = "maximize"
+        self.tasks["选读文章"] = Mock()
+        config.CAPS.update({"选读文章": 12, "强国运动": 2})
+        items = {"订阅": (2, 2), "本地频道": (1, 1), "选读文章": (6, 12), "强国运动": (0, 2)}
+        final = dict(items, 选读文章=(12, 12))
+        with (
+            patch.object(self.runner.score, "read", side_effect=[{"today": 9}, {"today": 15, "total": 115}]),
+            patch.object(self.runner.score, "read_items", side_effect=[items, final]),
+            patch.object(self.runner, "run_one", side_effect=lambda *a: (items.update(final) or 15, True)) as run,
+        ):
+            result = self.runner.execute(self.args, self.conn, 1, {}, self.runner.now()[:10])
+            self.assertEqual(result[0], 0)
+            run.assert_called_once()
+            self.assertIs(run.call_args.args[0], self.tasks["选读文章"])
+
+    def test_maximize_reports_gaps_without_duplicate_actions(self):
+        self.args.tasks = "maximize"
+        day = self.runner.now()[:10]
+        (self.root / "social-count.json").write_text(json.dumps({"date": day, "subscribe": 2}))
+        items = {"订阅": (1, 2), "本地频道": (1, 1)}
+        with (
+            patch.object(self.runner.score, "read", return_value={"today": 2, "total": 102}),
+            patch.object(self.runner.score, "read_items", return_value=items),
+            patch.object(self.runner, "run_one") as run,
+        ):
+            result = self.run_tasks()
+            self.assertEqual(result[0], 2)
+            self.assertIn("订阅 1/2", result[1])
+            run.assert_not_called()
+
+    def test_first_match_settled_not_full(self):
+        self.args.tasks = "maximize"
+        self.tasks["趣味答题"] = Mock()
+        config.CAPS.update({"趣味答题": 10})
+        items = {"订阅": (2, 2), "本地频道": (1, 1), "趣味答题": (8, 10)}
+        with (
+            patch.object(self.runner.score, "read", return_value={"today": 11, "total": 111}),
+            patch.object(self.runner.score, "read_items", return_value=items),
+            patch.object(self.runner, "run_one") as run,
+        ):
+            status, note = self.run_tasks()
+            self.assertEqual(status, 0)
+            self.assertIn("8/10", note)
+            run.assert_not_called()
+
+    def test_schedule_distinguishes_scored_and_full(self):
+        import server
+        day = self.runner.now()[:10]
+        path = self.root / "coverage.json"
+        with patch.object(server, "api_tasks", return_value=[{"name":"选读文章","cap":12}]):
+            for points in [6, 12]:
+                path.write_text(json.dumps({"date": day, "items": {"选读文章": [points, 12]}}))
+                self.assertTrue(server._covered_today(day, "missing"))
+                self.assertEqual(server._covered_today(day, "maximize"), points == 12)
+
+    def test_retry_only_once_with_progress(self):
+        self.args.tasks = "maximize"
+        self.tasks["每日答题"] = Mock()
+        config.CAPS["每日答题"] = 5
+        for delta in (0, 1):
+            items = {"订阅": (2, 2), "本地频道": (1, 1), "每日答题": (2, 5)}
+
+            def play(task, items, before, *args):
+                items["每日答题"] = (items["每日答题"][0] + delta, 5)
+                return before + delta, bool(delta)
+
+            with (
+                patch.object(self.runner.score, "read", side_effect=[
+                    {"today": 5}, {"today": 5 + 2 * delta, "total": 105 + 2 * delta}]),
+                patch.object(self.runner.score, "read_items", return_value=items),
+                patch.object(self.runner, "run_one", side_effect=play) as run,
+            ):
+                status, note = self.run_tasks()
+                self.assertEqual(status, 2)
+                self.assertIn("每日答题", note)
+                self.assertEqual(run.call_count, 2 if delta else 1)

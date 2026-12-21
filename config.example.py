@@ -83,4 +83,4 @@ ALLOW_DISPLAY_CHANGE = False  # 同意临时调整分辨率、密度与浅色模
 ALLOW_SOCIAL = False          # 评论与订阅
 AUTO_RUN = False              # 手动验证通过后再开启定时
 MULTISCALE = True  # 原尺寸不够确定时尝试 ±5% 和 ±10%
-SCHEDULE_TASKS = "missing"  # 定时仅补零分。设为 all 则执行所有可用项目。
+SCHEDULE_TASKS = "maximize"  # 尽量满分。只补零分用 missing，兼容旧模式 all。

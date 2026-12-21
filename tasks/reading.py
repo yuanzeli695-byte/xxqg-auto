@@ -21,7 +21,11 @@ class Reading(Task):
         return not score.full(items, self.name)
 
     def run(self, skip_pages=8) -> bool:
-        import score
+        self._position(skip_pages)
+        return self._read_batch(skip_pages)
+
+    @staticmethod
+    def _position(skip_pages):
         device.home()
         # 首页信息流顺序当天固定，上一轮读过的文章再读一遍不计分。
         # 开局先往下拨几屏，跳过当天已经读过的那几屏——同一天补跑时
@@ -30,6 +34,8 @@ class Reading(Task):
             device.swipe(360, 950, 360, 500, 400)
             time.sleep(1.2)
 
+    def _read_batch(self, skip_pages):
+        import score
         done = 0
         misses = 0
         # 上限 12 分：篇数 6 + 时长 6。留两篇余量应对个别篇目不计分
@@ -65,8 +71,11 @@ class Reading(Task):
             # 读分要切走文章页，模型抖动时一次能卡几分钟，别每篇都查
             if done % 3 == 0:
                 cur = score.read_items(force=True).get(self.name, (0, 0))[0]
+                print(f"    阅读积分 {cur}/{self.cap}")
                 if cur >= self.cap:
                     break
+                # 核分会离开信息流，重新定位到已读批次之后，避免反复打开首页文章。
+                self._position(skip_pages + 2 * done)
 
         print(f"    阅读 {done} 篇")
         return done > 0
