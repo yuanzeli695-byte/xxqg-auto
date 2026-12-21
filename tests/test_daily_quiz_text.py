@@ -289,6 +289,17 @@ class DailyQuizTextTests(unittest.TestCase):
                 ]):
             self.assertTrue(self.quiz._submit())
 
+    def test_tall_screen_marker_excludes_question_text(self):
+        image = Image.new("RGB", (720, 1600), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((590, 218, 599, 266), fill="black")
+        first = self.quiz._progress_marker(as_png(image))
+        draw.rectangle((568, 350, 620, 380), fill="black")
+        np.testing.assert_array_equal(first, self.quiz._progress_marker(as_png(image)))
+        draw.rectangle((580, 255, 609, 266), fill="black")
+        second = self.quiz._progress_marker(as_png(image))
+        self.assertGreater(np.mean(first != second), .02)
+
     def test_answer_changes_alone_do_not_change_progress_marker(self):
         with Image.open(TODAY) as original:
             image = original.convert("RGB")

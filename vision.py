@@ -72,9 +72,14 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=F
         "max_tokens": 8 if live else 300,
     }).encode()
 
-    kedaya = getattr(config, "PROVIDER", "") == "kedaya"
-    if kedaya and (not API_KEY or URL != "https://kedaya.ai/v1/chat/completions"):
-        raise RuntimeError("请检查 Kedaya 密钥文件及服务地址")
+    provider = getattr(config, "PROVIDER", "")
+    endpoints = {
+        "kedaya": "https://kedaya.ai/v1/chat/completions",
+        "deepseek": "https://api.deepseek.com/v1/chat/completions",
+    }
+    uses_flash = provider in endpoints
+    if uses_flash and (not API_KEY or URL != endpoints[provider]):
+        raise RuntimeError(f"请检查 {provider} 密钥文件及服务地址")
     opener = urllib.request.build_opener(_NoRedirect())
     chain = ([model] if model else []) + [m for m in config.MODEL_CHAIN if m != model]
     tried, last_error = [], "未知"
@@ -82,13 +87,13 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=F
         tried.append(candidate.split("/")[-1])
         payload = json.loads(body)
         payload["model"] = candidate
-        if kedaya:
+        if uses_flash:
             payload["thinking"] = {"type":"disabled"}
         req = urllib.request.Request(
             URL, json.dumps(payload).encode(),
             {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
         )
-        for attempt in range(1 if live or kedaya else 2):           # 网络抖动重试一次
+        for attempt in range(1 if live or uses_flash else 2):           # 网络抖动重试一次
             try:
                 with opener.open(req, timeout=timeout) as resp:
                     data = json.load(resp)
@@ -104,7 +109,7 @@ def ask(image, prompt: str, model=None, tries=3, timeout=30, quiet=False, live=F
                 break
             except Exception as exc:
                 last_error = type(exc).__name__
-                if attempt == 0 and not live and not kedaya:
+                if attempt == 0 and not live and not uses_flash:
                     time.sleep(1.5)
 
     if not quiet:

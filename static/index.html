@@ -251,6 +251,7 @@ async function refresh(){
     document.getElementById('model').textContent = [s.provider, s.model].filter(Boolean).join(' · ');
     document.getElementById('dot').className = 'dot' + (running ? ' on' : '');
     document.getElementById('phase').textContent =
+      s.phase === 'reconnecting' && running ? '断线重连中' :
       running ? ('运行中' + (s.task ? '：' + s.task : '')) : ({done:'已完成',partial:'部分完成',cancelled:'已取消',error:'未通过'}[s.phase] || '空闲');
     document.querySelector('.badge').dataset.state = running ? 'running' : (s.phase || 'idle');
     const sc = s.score || {};

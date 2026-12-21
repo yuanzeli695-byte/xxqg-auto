@@ -78,10 +78,34 @@ def _px(png, x, y):
     return np.asarray(Image.open(png).convert("RGB"))[int(y), int(x)]
 
 
+def _race_button(shot):
+    """在蓝色四人赛入口定位唯一的宽粉色按钮，避开中间的白色文字。"""
+    with Image.open(shot) as image:
+        width, height = image.size
+        top = int(height * .65)
+        rgb = np.asarray(image.convert("RGB"))[top:]
+    red, green, blue = rgb.transpose(2, 0, 1)
+    pink = (red > 200) & (green < 140) & (blue < 165)
+    background = (red < 145) & (blue > 150) & (green < 170)
+    wide = (pink.mean(axis=1) > .50) & background[:, :width // 15].all(axis=1)
+    edges = np.flatnonzero(np.diff(np.r_[False, wide, False]))
+    centers = [top + (start + end) // 2 for start, end in edges.reshape(-1, 2)
+               if .075 * width <= end - start <= .21 * width]
+    return centers[0] if len(centers) == 1 else None
+
+
 def _is_brown(px) -> bool:
     """「立即复活」「再来一局」这类主按钮是棕色 (约 180,160,130)。"""
     r, g, b = int(px[0]), int(px[1]), int(px[2])
     return r > 150 and 110 < g < 200 and 80 < b < 175 and r > g > b
+
+
+def _race_finished(shot):
+    # 四人赛的「继续挑战」变成左侧蓝色半宽按钮，只匹配原模板的文字。
+    with Image.open(vision.LOCAL_TEMPLATE_DIR / "继续挑战.png") as button:
+        label = button.crop((203, 36, 347, 78))
+    confidence, (x, y) = vision.ncc(shot, label)
+    return confidence >= .90 and x < 300 and y > device.HEIGHT * .55
 
 
 def _is_result_page(shot):
@@ -210,9 +234,9 @@ class FunQuiz(Task):
             time.sleep(5)
             return "双人对战"
 
-        px = _px(shot, 360, device.from_bottom(138))
-        if px[0] > 200 and px[1] < 140 and px[2] < 160:
-            device.tap(360, device.from_bottom(138))          # 四人赛
+        race_y = _race_button(shot)
+        if race_y is not None:
+            device.tap(360, race_y)
             time.sleep(6)
             return "四人赛"
 
@@ -239,6 +263,9 @@ class FunQuiz(Task):
             shot = device.shot("fun_q") if live else device.wait_stable("fun_q")
             rows = vision.option_rows(shot) if live else []
 
+            if live and not rows and answered and kind == "四人赛" and _race_finished(shot):
+                print("    四人赛已结算")
+                return answered
             if live and not rows and vision.find(shot, "对战状态异常.png", .94)[0]:
                 raise RuntimeError("应用提示游戏状态异常，已停止对战")
             revealed = live and vision.choice_revealed(shot)

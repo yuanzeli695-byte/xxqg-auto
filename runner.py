@@ -183,6 +183,55 @@ def finish_settings(result, note):
     return result, note
 
 
+def wait_for_phone(day, deadline):
+    """持有原运行锁，退出时仍由 main 负责最后一次设置恢复。"""
+    device.reset()
+    device.ACTIVE = False
+    write_state(phase="reconnecting", pid=os.getpid(), started_at=now())
+    emit({"t": "state", "phase": "reconnecting"})
+    emit({"t": "log", "msg": "[重连] 暂停任务，正在查找已绑定手机"})
+    last = None
+    while time.monotonic() < deadline and now()[:10] == day:
+        started = time.monotonic()
+        try:
+            serial = device._serial()
+            if portable.identity(serial) != (config.DATA_DIR / "device.id").read_text().strip():
+                return False
+            portable.restore(serial)
+            if not portable.locked(serial):
+                return now()[:10] == day
+            message = "已连接原手机，请解锁后继续"
+        except (RuntimeError, OSError) as exc:
+            message = str(exc)[:100] + "。" + device.wireless_status()
+        if message != last:
+            emit({"t": "log", "msg": "[重连] " + message})
+            last = message
+        time.sleep(max(0, 10 - (time.monotonic() - started)))
+    return False
+
+
+def run_with_recovery(args, conn, run_id, totals):
+    day = now()[:10]
+    resume_day = None
+    for attempt in range(4):
+        portable.on_transport_error = device.check_transport
+        try:
+            return execute(args, conn, run_id, totals, resume_day)
+        except device.Disconnected:
+            if attempt == 3 or not (config.DATA_DIR / "device.id").exists():
+                return 2, "连接反复中断，请检查无线调试"
+        finally:
+            portable.on_transport_error = None
+
+        if not wait_for_phone(day, time.monotonic() + 600):
+            return 2, "未能在当天恢复连接，请检查手机后补跑"
+        if args.force:
+            return 2, "已恢复连接，强制任务请核分后手动重启"
+        resume_day = day
+        score._cache.update(ts=0, data=None, items=None, items_ts=0)
+        emit({"t": "log", "msg": "[重连] 身份验证通过，重新核分后只补原范围内的零分项"})
+
+
 def main():
     global JSON_MODE
     parser = argparse.ArgumentParser()
@@ -216,7 +265,7 @@ def main():
 
     totals = {}
     try:
-        result, note = execute(args, conn, run_id, totals)
+        result, note = run_with_recovery(args, conn, run_id, totals)
     except Cancelled:
         result, note = 3, "已取消"
     except Exception as exc:
@@ -235,10 +284,10 @@ def main():
     return result
 
 
-def execute(args, conn, run_id, totals):
+def execute(args, conn, run_id, totals, resume_day=None):
     if not config.API_KEY or "REPLACE_WITH" in config.API_KEY:
         return 1, "请先配置视觉模型密钥"
-    missing = args.tasks == "missing"
+    missing = args.tasks == "missing" or resume_day is not None
     if missing and args.force:
         return 1, "补零分模式不能强制重跑"
     names = list(TASKS) if args.tasks in ("all", "missing") else [n.strip() for n in args.tasks.split(",")]
@@ -246,7 +295,7 @@ def execute(args, conn, run_id, totals):
         return 1, "任务不可用，请检查任务名和评论、订阅开关"
     if not device.preflight():
         return 1, "预检失败"
-    scoring_date = now()[:10]
+    scoring_date = resume_day or now()[:10]
     before = score.read(force=True)
     emit({"t": "state", "phase": "running", "score": before.get("today"),
           "total": before.get("total")})
@@ -257,7 +306,13 @@ def execute(args, conn, run_id, totals):
 
     if not items or before.get("today") is None:
         return 1, "无法确认初始积分，停止操作"
+    if resume_day and (set(items) != set(config.CAPS)
+                       or sum(pair[0] for pair in items.values()) != before["today"]):
+        return 2, "重连后明细与总分不一致，暂停操作"
     today = before["today"]
+    conn.execute("UPDATE runs SET score_before=COALESCE(score_before,?) WHERE id=?",
+                 (today, run_id))
+    conn.commit()
     fails = 0
     partial = False
 
@@ -281,6 +336,13 @@ def execute(args, conn, run_id, totals):
             if pair[0] != 0:
                 emit({"t": "log", "msg": f">>> {name} 今日已有积分，跳过"})
                 continue
+        if resume_day and name in ("订阅", "发表观点"):
+            record = config.DATA_DIR / "social-count.json"
+            actions = json.loads(record.read_text()) if record.exists() else {}
+            key = "subscribe" if name == "订阅" else "comment"
+            if actions.get("date") == resume_day and actions.get(key, 0):
+                emit({"t": "log", "msg": f">>> {name} 已有提交记录，等待到账，跳过"})
+                continue
         if not args.force and not task.available(items):
             emit({"t": "log", "msg": f">>> {name} 已满或今日已计分，跳过"})
             continue
@@ -294,22 +356,25 @@ def execute(args, conn, run_id, totals):
 
     final = score.read(force=True)
     totals.update(final)
-    conn.execute("UPDATE runs SET score_before=?,score_after=? WHERE id=?",
-                 (before.get("today"), final.get("today"), run_id))
+    conn.execute("UPDATE runs SET score_after=? WHERE id=?", (final.get("today"), run_id))
     conn.commit()
     if missing:
         checked = score.read_items(force=True)
-        if (scoring_date == now()[:10] and set(checked) == set(config.CAPS)
-                and final.get("total") is not None
-                and sum(v[0] for v in checked.values()) == final.get("today")):
+        verified = (scoring_date == now()[:10] and set(checked) == set(config.CAPS)
+                    and final.get("total") is not None
+                    and sum(v[0] for v in checked.values()) == final.get("today"))
+        if verified:
             path = config.DATA_DIR / "coverage.json"
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(dict(date=scoring_date, items=checked,
                                      total=final["total"], today=final["today"])))
             tmp.replace(path)
+            emit({"t": "items", "items": checked})
         unverified = [name for name in names if not checked.get(name, (0,0))[0]]
         if unverified:
             return 2, "仍为零分或无法核实：" + "、".join(unverified)
+        if verified:
+            return 0, "已核实目标项目全部得分"
     if final.get("today") is None or not items or partial:
         return 2, "部分任务未完成或无法核实得分"
     return 0, "执行完成"

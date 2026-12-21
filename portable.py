@@ -11,6 +11,10 @@ from PIL import Image
 import config
 
 
+# 执行器在任务期间安装检查函数。离线时跨过各任务的普通异常处理，回到核分入口。
+on_transport_error = None
+
+
 def query(serial, *args):
     readonly = args[:2] in (
         ("shell", "getprop"),
@@ -18,7 +22,7 @@ def query(serial, *args):
         ("shell", "pm"),
         ("shell", "settings"),
         ("exec-out", "screencap"),
-    ) or (args[:2] == ("shell", "wm") and len(args) == 3)
+    ) or args == ("shell", "cmd", "uimode", "night") or (args[:2] == ("shell", "wm") and len(args) == 3)
     for attempt in range(2):
         try:
             result = subprocess.run(
@@ -26,10 +30,14 @@ def query(serial, *args):
             )
             break
         except subprocess.TimeoutExpired:
+            if on_transport_error:
+                on_transport_error(serial)
             if not readonly or attempt:
                 raise RuntimeError("设备查询超时，请检查无线连接") from None
             time.sleep(0.6)
     if result.returncode:
+        if on_transport_error:
+            on_transport_error(serial)
         raise RuntimeError("设备查询失败，请检查调试授权和连接")
     return result.stdout
 

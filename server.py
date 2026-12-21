@@ -49,7 +49,11 @@ def check(restore: bool = False):
             online = device._serials()
             if restore:
                 portable.restore(portable.select(online))
-            return portable.inspect(online)
+            if not online:
+                raise RuntimeError("设备离线。" + device.wireless_status())
+            report = portable.inspect(online)
+            report["无线发现"] = device.wireless_status()
+            return report
         except Exception as exc:
             raise HTTPException(409, str(exc)[:120]) from exc
 
@@ -149,6 +153,10 @@ def _reader(child):
             summary = "  ".join(f"{k} {v[0]}/{v[1]}" for k, v in last_items.items())
             push(f"[进度] {summary}")
         elif t == "state":
+            if evt.get("phase") in ("preflight", "reconnecting"):
+                task_state.clear()
+                last_items.clear()
+                last_score.update(today=None, total=None)
             if evt.get("score") is not None:
                 last_score["today"] = evt["score"]
             if evt.get("total") is not None:
@@ -216,9 +224,9 @@ def api_state():
     with proc_lock:
         running = bool(proc and proc.poll() is None)
     # 服务重启后内存里没有分数，用 state.json 落盘的值兜底
-    if last_score["today"] is None and isinstance(st.get("score"), int):
+    if isinstance(st.get("score"), int):
         last_score["today"] = st["score"]
-    if last_score["total"] is None and isinstance(st.get("total"), int):
+    if isinstance(st.get("total"), int):
         last_score["total"] = st["total"]
     st["running"] = running
     st["pending_restore"] = (config.DATA_DIR / "restore.json").exists() and not running
@@ -353,6 +361,34 @@ def scheduler():
         time.sleep(30)
 
 
+def watch_wireless():
+    """通过 ADB_SERVER_SOCKET 复用宿主机服务。运行期间由持锁的执行器负责重连。"""
+    import device
+    previous = None
+    while True:
+        time.sleep(10)
+        with proc_lock:
+            if proc and proc.poll() is None:
+                continue
+        if not (config.DATA_DIR / "device.id").is_file() or not device.ADDR_FILE.is_file():
+            continue
+        selected = getattr(config, "DEVICE_SERIAL", "").strip()
+        if selected and not device._endpoint(selected):
+            continue
+        try:
+            if device._serials():
+                previous = None
+                continue
+            # 仅恢复传输连接，地址由下次持锁的执行器在验证身份后写入。
+            device._serial(remember=False)
+            message = "已自动重连绑定设备"
+        except (RuntimeError, OSError) as exc:
+            message = str(exc)[:120]
+        if previous != message:
+            push("[无线调试] " + message)
+            previous = message
+
+
 @app.on_event("startup")
 def _startup():
     try:
@@ -360,6 +396,7 @@ def _startup():
             config.LOG_FILE.replace(config.LOG_FILE.with_suffix(".old"))
     except Exception:
         pass
+    threading.Thread(target=watch_wireless, daemon=True).start()
     if getattr(config, "AUTO_RUN", False):
         threading.Thread(target=scheduler, daemon=True).start()
 

@@ -56,7 +56,7 @@ def _announcements():
     try:
         proc = subprocess.run(["adb", "mdns", "services"], capture_output=True,
                               text=True, timeout=5)
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return []
     result = []
     for line in proc.stdout.splitlines():
@@ -80,7 +80,48 @@ def _addresses(saved, binding):
     return list(dict.fromkeys(candidates))[:3]
 
 
-def _serial():
+class Disconnected(BaseException):
+    """只由执行器接收，防止页面识别的 except Exception 吞掉断线。"""
+
+
+def check_transport(target):
+    if not target:
+        return
+    try:
+        if target in _serials():
+            return
+    except (OSError, RuntimeError):
+        pass
+    raise Disconnected()
+
+
+def wireless_status():
+    bound = config.DATA_DIR / "device.id"
+    if not bound.is_file():
+        return "尚未绑定设备"
+    saved = _endpoint(ADDR_FILE.read_text()) if ADDR_FILE.exists() else None
+    if _addresses(saved, bound.read_text().strip()):
+        return "发现候选调试端口，连接时校验手机身份"
+    return "未发现匹配的 mDNS 广播，请核对无线调试端口与 Wi-Fi"
+
+
+def _serial(*, remember=True):
+    import portable
+    try:
+        return _connect(remember)
+    except (OSError, RuntimeError):
+        if not portable.on_transport_error or not (config.DATA_DIR / "device.id").exists():
+            raise
+        try:
+            online = _serials()
+        except (OSError, RuntimeError):
+            online = []
+        if online:
+            raise
+        raise Disconnected() from None
+
+
+def _connect(remember):
     import portable
     selected = getattr(config, "DEVICE_SERIAL", "").strip()
     bound_file = config.DATA_DIR / "device.id"
@@ -104,7 +145,7 @@ def _serial():
             raise
         if binding and portable.identity(target) != binding:
             raise RuntimeError("在线设备与绑定手机不一致，停止连接")
-        if binding and _endpoint(target) and target != saved:
+        if remember and binding and _endpoint(target) and target != saved:
             tmp = ADDR_FILE.with_name(ADDR_FILE.name+".tmp")
             tmp.write_text(target)
             tmp.replace(ADDR_FILE)
@@ -202,6 +243,9 @@ def sh(*args, timeout=30, retry=2) -> bytes:
             raise RuntimeError(result.stderr.decode("utf-8", "ignore").strip()[:120])
         return result.stdout
     except (subprocess.TimeoutExpired, RuntimeError):
+        import portable
+        if portable.on_transport_error:
+            portable.on_transport_error(SERIAL)
         if retry <= 0:
             raise
         reset()
@@ -465,13 +509,14 @@ def set_ime(which: str = "adb"):
 def preflight(verbose=True):
     import portable
     global ACTIVE
+    ACTIVE = False
     reset()
     current = serial()
     if not portable.query(current, "shell", "pm", "path", PKG).startswith(b"package:"):
         raise RuntimeError("未找到目标应用")
     configure_viewport(portable.prepare(current))
     ACTIVE = True
-    if _endpoint(current):
+    if _endpoint(current) and (not ADDR_FILE.exists() or ADDR_FILE.read_text() != current):
         ADDR_FILE.write_text(current)
     home()
     ensure_resolution()

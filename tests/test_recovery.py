@@ -1,0 +1,127 @@
+"""断线时只允许重新核分，不能重放可能已送达的点击。"""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import config
+import device
+import portable
+
+
+@unittest.skipUnless(sys.platform == "linux", "Docker runner")
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        import runner
+        self.runner = runner
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "device.id").write_text("bound")
+        self.args = SimpleNamespace(tasks="missing", force=False)
+        self.conn = Mock()
+        self.tasks = {"订阅": Mock(), "本地频道": Mock()}
+        for ctx in (
+            patch.multiple(config, DATA_DIR=self.root, API_KEY="offline",
+                           CAPS={"订阅": 2, "本地频道": 1}),
+            patch.multiple(device, ACTIVE=False, SERIAL="old"),
+            patch.object(runner, "TASKS", self.tasks),
+            patch.object(runner, "write_state"),
+            patch.object(runner, "emit"),
+            patch.object(runner.score, "_cache", {}),
+            patch.object(device, "preflight", return_value=True),
+            patch.object(device, "_serial", return_value="new"),
+            patch.object(portable, "identity", return_value="bound"),
+            patch.object(portable, "restore"),
+            patch.object(portable, "locked", return_value=False),
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def run_tasks(self):
+        return self.runner.run_with_recovery(self.args, self.conn, 1, {})
+
+    def test_click_arrived_before_disconnect(self):
+        initial = {"订阅": (0, 2), "本地频道": (0, 1)}
+        recovered = {"订阅": (1, 2), "本地频道": (0, 1)}
+        final = {"订阅": (1, 2), "本地频道": (1, 1)}
+        totals = [{"today": i, "total": 100 + i} for i in range(3)]
+        with (
+            patch.object(self.runner.score, "read", side_effect=totals),
+            patch.object(self.runner.score, "read_items", side_effect=[initial, recovered, final]),
+            patch.object(self.runner, "run_one", side_effect=[device.Disconnected(), (2, True)]) as run,
+        ):
+            self.assertEqual(self.run_tasks()[0], 0)
+            self.assertEqual([c.args[0] for c in run.call_args_list], list(self.tasks.values()))
+            self.assertEqual(json.loads((self.root / "coverage.json").read_text())["today"], 2)
+            portable.restore.assert_called_once_with("new")
+            self.assertIsNone(portable.on_transport_error)
+
+    def test_wrong_phone_never_restores(self):
+        portable.identity.return_value = "foreign"
+        with patch.object(self.runner, "execute", side_effect=device.Disconnected()) as execute:
+            self.assertEqual(self.run_tasks()[0], 2)
+            portable.restore.assert_not_called()
+            execute.assert_called_once()
+
+    def test_no_resume_after_midnight(self):
+        with (
+            patch.object(self.runner, "execute", side_effect=device.Disconnected()) as execute,
+            patch.object(self.runner, "now", side_effect=["2026-12-21", "2026-12-22", "2026-12-22"]),
+        ):
+            self.assertEqual(self.run_tasks()[0], 2)
+            device._serial.assert_not_called()
+            execute.assert_called_once()
+
+    def test_no_forced_replay(self):
+        self.args.force = True
+        self.args.tasks = "订阅"
+        with patch.object(self.runner, "execute", side_effect=device.Disconnected()) as execute:
+            self.assertEqual(self.run_tasks()[0], 2)
+            execute.assert_called_once()
+
+    def test_lost_input_does_not_retry(self):
+        with (
+            patch.object(portable, "on_transport_error", device.check_transport),
+            patch.object(device, "_serials", return_value=[]),
+            patch.object(device.subprocess, "run", return_value=Mock(returncode=1, stderr=b"offline")) as adb,
+        ):
+            with self.assertRaises(device.Disconnected):
+                device.sh("shell", "input", "tap", 100, 100)
+            adb.assert_called_once()
+
+    def test_delayed_social_points_are_not_replayed(self):
+        day = self.runner.now()[:10]
+        (self.root / "social-count.json").write_text(json.dumps({"date": day, "subscribe": 1}))
+        items = {"订阅": (0, 2), "本地频道": (1, 1)}
+        with (
+            patch.object(self.runner.score, "read", return_value={"today": 1, "total": 101}),
+            patch.object(self.runner.score, "read_items", return_value=items),
+            patch.object(self.runner, "run_one") as run,
+        ):
+            result = self.runner.execute(self.args, self.conn, 1, {}, day)
+            self.assertEqual(result[0], 2)
+            run.assert_not_called()
+
+    def test_stop_interrupts_wait(self):
+        with (
+            patch.object(self.runner, "execute", side_effect=device.Disconnected()),
+            patch.object(portable, "locked", return_value=True),
+            patch.object(self.runner.time, "sleep", side_effect=self.runner.Cancelled()),
+        ):
+            with self.assertRaises(self.runner.Cancelled):
+                self.run_tasks()
+            self.assertIsNone(portable.on_transport_error)
+
+    def test_unknown_scores_stop_recovery(self):
+        with (
+            patch.object(self.runner.score, "read", return_value={"today": 4}),
+            patch.object(self.runner.score, "read_items", return_value={"订阅": (0, 2)}),
+            patch.object(self.runner, "run_one") as run,
+        ):
+            result = self.runner.execute(self.args, self.conn, 1, {}, self.runner.now()[:10])
+            self.assertEqual(result[0], 2)
+            run.assert_not_called()

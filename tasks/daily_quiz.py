@@ -283,9 +283,10 @@ class DailyQuiz(Task):
     def _progress_marker(shot):
         # 只比较右上方当前题号区域；不把选中答案、键盘变化当成翻题。
         with Image.open(shot) as im:
-            w, h = im.size
+            # 题卡从顶部按宽度排版。长屏按高度换算会截到题干。
+            w = im.width
             return np.asarray(im.convert("L").crop((
-                int(w * 0.79), int(h * 0.18), int(w * 0.86), int(h * 0.24),
+                int(w * 0.79), int(w * 0.28), int(w * 0.86), int(w * 0.425),
             ))).copy()
 
     def _submit(self, final=False):

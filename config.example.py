@@ -23,7 +23,7 @@ LOCK_FILE = DATA_DIR / "run.lock"
 # Windows/macOS 的 Docker Desktop 必须绑 0.0.0.0 才能通过端口映射访问
 BIND_HOST = os.environ.get("XXQG_BIND", "127.0.0.1")
 
-PROVIDER = "siliconflow"  # 可改为 kedaya，使用独立的密钥文件
+PROVIDER = "siliconflow"  # 可改为 kedaya 或 deepseek，使用各自的密钥文件
 API_KEY = os.environ.get(
     "XXQG_API_KEY",
     "sk-REPLACE_WITH_YOUR_KEY",
@@ -47,6 +47,12 @@ if PROVIDER == "kedaya":
     key_file = Path(os.getenv("XXQG_KEDAYA_KEY_FILE", "/run/xxqg/kedaya.key"))
     API_KEY = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else ""
     URL = "https://kedaya.ai/v1/chat/completions"
+    MODEL_FAST = MODEL_SMART = MODEL_MAA = "deepseek-flash"
+    MODEL_CHAIN = [MODEL_FAST]
+elif PROVIDER == "deepseek":
+    key_file = Path(os.getenv("XXQG_DEEPSEEK_KEY_FILE", "/run/xxqg/deepseek.key"))
+    API_KEY = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else ""
+    URL = "https://api.deepseek.com/v1/chat/completions"
     MODEL_FAST = MODEL_SMART = MODEL_MAA = "deepseek-flash"
     MODEL_CHAIN = [MODEL_FAST]
 elif PROVIDER != "siliconflow":

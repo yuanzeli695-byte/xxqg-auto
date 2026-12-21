@@ -106,6 +106,18 @@ class DeviceAddress(unittest.TestCase):
             device.serial()
         self.run.assert_called_once()
 
+    def test_monitor_does_not_write_new_address(self):
+        self.online.side_effect = [[], [], [], [NEW]]
+        self.run.return_value.stdout = "adb-serial-x _adb-tls-connect._tcp. " + NEW
+        self.assertEqual(device._serial(remember=False), NEW)
+        self.assertEqual(self.addr.read_text(), OLD)
+
+    def test_no_server_during_preflight(self):
+        self.online.side_effect = RuntimeError("ADB server unavailable")
+        with patch.object(portable, "on_transport_error", device.check_transport):
+            with self.assertRaises(device.Disconnected):
+                device._serial()
+
     def test_duplicate_addresses_bounded(self):
         self.run.return_value.stdout = (
             "adb-serial-x _adb-tls-connect._tcp " + NEW + "\n"

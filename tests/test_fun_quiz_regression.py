@@ -11,8 +11,10 @@ mock，ncc 不会真正执行；容器内 scipy 正常存在，stub 不会插入
     docker cp tests xxqg:/app/tests
     docker exec xxqg python -m unittest discover -s tests -v
 """
+import io
 import sys
 import unittest
+from PIL import Image, ImageDraw
 from pathlib import Path
 from unittest import mock
 
@@ -33,6 +35,16 @@ from tasks import fun_quiz as fq
 
 class ParseChoiceTest(unittest.TestCase):
     """模型输出严格解析：只认一个序号/字母，拒绝解释串。"""
+
+    def test_race_button_on_tall_and_standard_screens(self):
+        for height, y in ((1600, 1341), (1280, 1142)):
+            image = Image.new("RGB", (720, height), (64, 81, 185))
+            draw = ImageDraw.Draw(image)
+            draw.rounded_rectangle((88, y-53, 632, y+53), radius=52, fill=(244, 77, 111))
+            draw.rectangle((305, y-15, 415, y+15), fill="white")
+            data = io.BytesIO()
+            image.save(data, format="PNG")
+            self.assertEqual(fq._race_button(data), y)
 
     def test_accepts_single_token(self):
         cases = {
