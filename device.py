@@ -442,6 +442,18 @@ def key(code):
     sh("shell", "input", "keyevent", code)
 
 
+def back_to_feed():
+    """返回指令可能已送达。超时后只核验原设备与首页，不再发第二次返回。"""
+    try:
+        key(4)
+    except subprocess.TimeoutExpired:
+        ensure_resolution()
+        focus = activity()
+        if PKG + "/" not in focus or "HomeActivity" not in focus:
+            raise RuntimeError("返回超时且未确认首页，停止本项并重新核分") from None
+        print("    返回响应超时，已核实回到首页，继续")
+
+
 def activity() -> str:
     out = sh("shell", "dumpsys", "window").decode("utf-8", "ignore")
     for line in out.splitlines():

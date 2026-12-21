@@ -199,3 +199,36 @@ class RevealedTest(unittest.TestCase):
             stream = io.BytesIO()
             im.save(stream, format="PNG")
             self.assertEqual(vision.choice_revealed(stream), expected)
+
+
+class MediaResumeTest(unittest.TestCase):
+    def test_second_video_moves_below_first_title_on_long_screen(self):
+        from tasks import video
+        from unittest.mock import patch
+        for height, y in [(1280, 878), (1600, 1030)]:
+            with patch.object(video.device, "HEIGHT", height):
+                self.assertEqual(video.video_spot(1)[1], y)
+                self.assertEqual(video.video_spot(2)[1], 520)
+
+    def test_partial_video_cycles_all_channels_after_timeout(self):
+        from tasks import video
+        from unittest.mock import patch, call
+        import subprocess
+        with patch.object(video, "device") as phone, patch.object(
+            video.Video, "_open_tv", side_effect=[subprocess.TimeoutExpired("adb", 30), False, False, False]
+        ) as opened:
+            self.assertFalse(video.Video().run(4))
+            self.assertEqual(opened.call_args_list, [call(4), call(4), call(0), call(0)])
+            phone.ensure_resolution.assert_called_once()
+            phone.tap.assert_not_called()
+
+    def test_external_article_never_receives_back_or_swipe(self):
+        from tasks import reading
+        from unittest.mock import patch
+        with patch.object(reading, "device") as phone, patch.object(reading.time, "sleep"):
+            phone.PKG = "test.package"
+            phone.activity.side_effect = ["test.package/.HomeActivity", "external/.Window2Activity"]
+            with self.assertRaises(RuntimeError):
+                reading.Reading()._open_article()
+            phone.key.assert_not_called()
+            phone.swipe.assert_not_called()

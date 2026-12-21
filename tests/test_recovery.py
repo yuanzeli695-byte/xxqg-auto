@@ -203,3 +203,15 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(status, 2)
                 self.assertIn("每日答题", note)
                 self.assertEqual(run.call_count, 2 if delta else 1)
+
+    def test_checkpoint_needs_same_day_and_matching_totals(self):
+        day = self.runner.now()[:10]
+        items = {"订阅": (1, 2), "本地频道": (1, 1)}
+        total = {"today": 2, "total": 100}
+        save = self.runner.save_coverage
+        self.assertTrue(save(day, items, total))
+        self.assertFalse(save("2000-01-01", items, total))
+        self.assertFalse(save(day, items, {"today": 1, "total": 99}))
+        self.assertFalse(save(day, {"订阅": (2, 2)}, total))
+        self.assertFalse(save(day, dict(items, 订阅=(1, 1)), total))
+        self.assertEqual(json.loads((self.root / "coverage.json").read_text())["total"], 100)

@@ -170,3 +170,23 @@ class DeviceAddress(unittest.TestCase):
             for saved, binding in [(OLD, ""), ("8.8.8.8:12345", ID), (None, ID)]:
                 self.assertEqual(device._direct_addresses(saved, binding), [])
             factory.assert_not_called()
+
+    def test_lost_back_response_never_sends_a_second_key(self):
+        with (
+            patch.object(device, "key", side_effect=subprocess.TimeoutExpired("adb", 30)) as key,
+            patch.object(device, "ensure_resolution") as verify,
+            patch.object(device, "activity", return_value=device.PKG + "/.HomeActivity"),
+        ):
+            device.back_to_feed()
+            verify.assert_called_once()
+            key.assert_called_once_with(4)
+
+    def test_back_timeout_on_another_screen_stops(self):
+        with (
+            patch.object(device, "key", side_effect=subprocess.TimeoutExpired("adb", 30)) as key,
+            patch.object(device, "ensure_resolution"),
+            patch.object(device, "activity", return_value="other/.HomeActivity"),
+        ):
+            with self.assertRaises(RuntimeError):
+                device.back_to_feed()
+            key.assert_called_once_with(4)

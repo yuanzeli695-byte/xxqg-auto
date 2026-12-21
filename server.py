@@ -232,7 +232,7 @@ def api_state():
     st["pending_restore"] = (config.DATA_DIR / "restore.json").exists() and not running
     st["tasks"] = task_state
     st["items"] = last_items
-    if not running and not last_items:
+    if not last_items and (not running or st.get("phase") == "reconnecting"):
         try:
             proof = json.loads((config.DATA_DIR / "coverage.json").read_text())
             if proof["date"] == datetime.date.today().isoformat():

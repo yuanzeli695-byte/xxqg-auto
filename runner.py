@@ -125,6 +125,22 @@ def on_signal(signum, frame):
         raise Cancelled()
 
 
+def save_coverage(day, items, totals):
+    """仅保存同一天且与积分总数吻合的完整快照，避免中断后回退到旧进度。"""
+    if (day != now()[:10] or set(items) != set(config.CAPS)
+            or totals.get("total") is None
+            or any(cap != config.CAPS[name] or not 0 <= cur <= cap
+                   for name, (cur, cap) in items.items())
+            or sum(pair[0] for pair in items.values()) != totals.get("today")):
+        return False
+    path = config.DATA_DIR / "coverage.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(date=day, items=items, total=totals["total"],
+                                   today=totals["today"])))
+    tmp.replace(path)
+    return True
+
+
 def run_one(task, items, before_today, conn, run_id):
     started = now()
     emit({"t": "task", "task": task.name, "phase": "start"})
@@ -138,7 +154,13 @@ def run_one(task, items, before_today, conn, run_id):
     # 按单项分数算增量：积分有延迟，用今日总分会把上一任务的分数记到这一项
     before_pair = items.get(task.name) or score.read_items(force=True).get(task.name)
     try:
-        ok = task.run()
+        if task.name == "选读文章" and before_pair:
+            # 有阅读记录时从更靠后的信息流开始，避免重复当天首批文章。
+            ok = task.run(skip_pages=8 + before_pair[0])
+        elif task.name == "视听学习" and before_pair:
+            ok = task.run(start_channel=before_pair[0] // 2)
+        else:
+            ok = task.run()
     except Exception:
         note = traceback.format_exc(limit=3).strip().splitlines()[-1]
         emit({"t": "log", "msg": f"    异常：{note}"})
@@ -156,7 +178,11 @@ def run_one(task, items, before_today, conn, run_id):
             note = note or "未计分"
     else:
         note = note or "无法核实单项分数"
-    after = score.read().get("today")
+    observed = score.read()
+    after = observed.get("today")
+    if save_coverage(started[:10], items_after, observed):
+        emit({"t": "items", "items": items_after})
+        emit({"t": "state", "phase": "running", "score": after, "total": observed["total"]})
     if after is not None:
         before_today = after
 
@@ -312,6 +338,8 @@ def execute(args, conn, run_id, totals, resume_day=None):
                        or sum(pair[0] for pair in items.values()) != before["today"]):
         return 2, "明细与总分不一致，暂停操作"
     today = before["today"]
+    if maximize:
+        save_coverage(scoring_date, items, before)
     conn.execute("UPDATE runs SET score_before=COALESCE(score_before,?) WHERE id=?",
                  (today, run_id))
     conn.commit()
@@ -361,7 +389,6 @@ def execute(args, conn, run_id, totals, resume_day=None):
         partial |= not gained
         fails = 0 if gained else fails + 1
         if maximize:
-            emit({"t": "items", "items": items})
             # 有实际增量才追加一次，先让其余项目跑完。社交操作不入重试队列。
             if (gained and name in ("选读文章", "视听学习", "每日答题")
                     and name not in retried and items[name][0] < config.CAPS[name]):
@@ -377,15 +404,8 @@ def execute(args, conn, run_id, totals, resume_day=None):
     conn.commit()
     if missing or maximize:
         checked = score.read_items(force=True)
-        verified = (scoring_date == now()[:10] and set(checked) == set(config.CAPS)
-                    and final.get("total") is not None
-                    and sum(v[0] for v in checked.values()) == final.get("today"))
+        verified = save_coverage(scoring_date, checked, final)
         if verified:
-            path = config.DATA_DIR / "coverage.json"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(dict(date=scoring_date, items=checked,
-                                     total=final["total"], today=final["today"])))
-            tmp.replace(path)
             emit({"t": "items", "items": checked})
         if maximize:
             if not verified:

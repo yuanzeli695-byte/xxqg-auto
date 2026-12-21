@@ -28,8 +28,7 @@ class Reading(Task):
     def _position(skip_pages):
         device.home()
         # 首页信息流顺序当天固定，上一轮读过的文章再读一遍不计分。
-        # 开局先往下拨几屏，跳过当天已经读过的那几屏——同一天补跑时
-        # 4 屏不够（14 篇只涨 9 分），这里按当天已跑过的轮次再多拨一些。
+        # 调用方依据今日积分和已读批次提供起始滚动次数。
         for _ in range(skip_pages):
             device.swipe(360, 950, 360, 500, 400)
             time.sleep(1.2)
@@ -57,7 +56,7 @@ class Reading(Task):
                         raise RuntimeError("滑动超时后页面已改变，停止阅读") from None
                     print("    滑动超时，已确认仍在文章页")
                 time.sleep(8)
-            device.key(4)
+            device.back_to_feed()
             time.sleep(2)
             # 返回后把列表往下拨两屏。滑少了会反复点中同一批文章——
             # 同一篇重复阅读不计分（实测第二轮跑 14 篇只涨 2 分）。
@@ -70,9 +69,12 @@ class Reading(Task):
 
             # 读分要切走文章页，模型抖动时一次能卡几分钟，别每篇都查
             if done % 3 == 0:
-                cur = score.read_items(force=True).get(self.name, (0, 0))[0]
-                print(f"    阅读积分 {cur}/{self.cap}")
-                if cur >= self.cap:
+                pair = score.read_items(force=True).get(self.name)
+                if not pair:
+                    print("    无法确认阅读积分，结束本批并重新核分")
+                    break
+                print(f"    阅读积分 {pair[0]}/{self.cap}")
+                if pair[0] >= self.cap:
                     break
                 # 核分会离开信息流，重新定位到已读批次之后，避免反复打开首页文章。
                 self._position(skip_pages + 2 * done)
@@ -102,6 +104,10 @@ class Reading(Task):
             device.tap(360, y)
             time.sleep(4)
             act = device.activity()
+            if device.PKG + "/" not in act:
+                # 专题链接可能打开外部应用，不在其他应用按返回或滑动。
+                print("    已离开目标应用，停止本批并重新核分")
+                raise RuntimeError("文章入口离开目标应用")
             if any(k in act for k in ("Window2Activity", "CommonWebViewActivity")):
                 return True
             if "HomeActivity" in act:
